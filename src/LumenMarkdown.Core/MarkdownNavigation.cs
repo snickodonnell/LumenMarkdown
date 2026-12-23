@@ -9,7 +9,8 @@ public static class MarkdownNavigation
         if (line.Kind is not (>= MarkdownKind.Heading1 and <= MarkdownKind.Heading6)) return line.Text;
         var level = (int)line.Kind - (int)MarkdownKind.Heading1 + 1;
         var text = line.Text.TrimStart();
-        if (text.Length <= level || text[level] != ' ') return text;
+        // Underlined headings have no '#' prefix to remove.
+        if (text.Length <= level || text[level] != ' ' || text.AsSpan(0, level).IndexOfAnyExcept('#') >= 0) return text.Trim();
         text = text[(level + 1)..].Trim();
         // An optional closing sequence of '#' only counts when separated by a space ("## C#" keeps its '#').
         var closing = text.TrimEnd('#');

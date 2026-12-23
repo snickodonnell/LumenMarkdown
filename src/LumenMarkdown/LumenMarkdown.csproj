@@ -8,9 +8,9 @@
     <AssemblyName>LumenMarkdown</AssemblyName>
     <RootNamespace>LumenMarkdown</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.4.1</Version>
-    <AssemblyVersion>1.4.1.0</AssemblyVersion>
-    <FileVersion>1.4.1.0</FileVersion>
+    <Version>1.5.0</Version>
+    <AssemblyVersion>1.5.0.0</AssemblyVersion>
+    <FileVersion>1.5.0.0</FileVersion>
     <ApplicationIcon>Assets\LumenMarkdown.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
@@ -18,5 +18,6 @@
     <Resource Include="Assets\LumenMarkdown-128.png" />
     <None Include="Assets\LumenMarkdown.ico" />
     <None Include="Assets\LumenMarkdown.png" />
+    <InternalsVisibleTo Include="LumenMarkdown.UiTests" />
   </ItemGroup>
 </Project>

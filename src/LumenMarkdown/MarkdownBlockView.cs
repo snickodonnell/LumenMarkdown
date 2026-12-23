@@ -14,6 +14,8 @@ public sealed class MarkdownBlockView : Border
     /// <summary>Left/right margin of the block border; block padding adds the rest of the 34px content gutter.</summary>
     private const double BlockMargin = 12;
     private const double ContentGutter = 34;
+    /// <summary>Space reserved for a bullet or number, so wrapped and follow-on text lines up with the item's text.</summary>
+    private const double ListMarkerWidth = 24;
     private static readonly FontFamily MonoFont = new("Cascadia Mono, Consolas");
 
     private DocumentLineItem? _item;
@@ -46,7 +48,7 @@ public sealed class MarkdownBlockView : Border
         if (e.PropertyName == nameof(DocumentTab.SearchQuery)) Render(_item);
         else if (e.PropertyName == nameof(DocumentTab.ViewportWidth))
         {
-            if (_item.Line.Kind is MarkdownKind.Table or MarkdownKind.TableHeader) Render(_item);
+            if (_item.Kind is MarkdownKind.Table or MarkdownKind.TableHeader) Render(_item);
             else ApplyColumnWidth(_item);
         }
     }
@@ -61,7 +63,7 @@ public sealed class MarkdownBlockView : Border
     /// </summary>
     private void ApplyColumnWidth(DocumentLineItem item)
     {
-        if (IsFullWidth(item.Line.Kind)) return;
+        if (IsFullWidth(item.Kind)) return;
         var viewport = item.Owner.ViewportWidth;
         if (viewport > 0)
         {
@@ -77,7 +79,7 @@ public sealed class MarkdownBlockView : Border
 
     private void Render(DocumentLineItem item)
     {
-        var line = item.Line;
+        var line = item.ReadLine();
         Width = double.NaN;
         MaxWidth = double.PositiveInfinity;
         HorizontalAlignment = HorizontalAlignment.Left;
@@ -123,7 +125,7 @@ public sealed class MarkdownBlockView : Border
         var text = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 24, FontSize = 15 };
         text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         var content = Normalize(line);
-        var listIndent = Math.Min(LeadingColumns(line.Text), 24) * 6;
+        string? marker = null;
 
         switch (line.Kind)
         {
@@ -142,29 +144,55 @@ public sealed class MarkdownBlockView : Border
                 text.SetResourceReference(TextBlock.ForegroundProperty, "MutedTextBrush");
                 break;
             case MarkdownKind.Bullet:
-                content = (listIndent > 0 ? "◦  " : "•  ") + content;
-                Padding = new Thickness(38 + listIndent, 2, 22, 2);
+                marker = line.ListIndent > 1 ? "◦" : "•";
                 break;
             case MarkdownKind.Numbered:
-                Padding = new Thickness(38 + listIndent, 2, 22, 2);
+                var markerEnd = content.AsSpan().IndexOfAny('.', ')') + 1;
+                marker = content[..markerEnd];
+                content = content[markerEnd..].TrimStart();
                 break;
             case MarkdownKind.Task:
                 var completed = IsCompletedTask(line.Text);
-                content = (completed ? "☑  " : "☐  ") + content;
-                Padding = new Thickness(38 + listIndent, 2, 22, 2);
+                marker = completed ? "☑" : "☐";
                 if (completed) { text.TextDecorations = TextDecorations.Strikethrough; text.Opacity = 0.65; }
                 break;
         }
 
         InlineFormatter.Apply(text, content, item.Owner.RequestLink);
-        Child = text;
+        if (marker is not null) ShowListItem(marker, text, line.ListIndent);
+        else
+        {
+            if (line.ListIndent > 0 && line.Kind == MarkdownKind.Paragraph)
+                Padding = new Thickness(ContentGutter - BlockMargin + ListTextOffset(line.ListIndent), 2, 22, 2);
+            Child = text;
+        }
     }
+
+    private void ShowListItem(string marker, TextBlock text, int listIndent)
+    {
+        var markerText = new TextBlock
+        {
+            Text = marker, FontSize = text.FontSize, LineHeight = text.LineHeight, Opacity = text.Opacity,
+            MinWidth = ListMarkerWidth, Padding = new Thickness(0, 0, 6, 0)
+        };
+        markerText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        DockPanel.SetDock(markerText, Dock.Left);
+        var row = new DockPanel();
+        row.Children.Add(markerText);
+        row.Children.Add(text);
+        Padding = new Thickness(ContentGutter - BlockMargin + ListTextOffset(listIndent) - ListMarkerWidth, 2, 22, 2);
+        Child = row;
+    }
+
+    /// <summary>Distance from the reading column's edge to the text of a list item.</summary>
+    private static double ListTextOffset(int listIndent) => 16 + Math.Clamp(listIndent - 1, 0, 24) * 6 + ListMarkerWidth;
 
     private void RenderCode(MarkdownLine line, bool highlighted)
     {
         HorizontalAlignment = HorizontalAlignment.Stretch;
         if (!highlighted) SetResourceReference(BackgroundProperty, "CodeBrush");
-        Margin = new Thickness(ContentGutter, 0, ContentGutter, 0);
+        var left = ContentGutter + (line.ListIndent > 0 ? ListTextOffset(line.ListIndent) : 0);
+        Margin = new Thickness(left, 0, ContentGutter, 0);
         var text = new TextBlock { FontFamily = MonoFont, TextWrapping = TextWrapping.NoWrap };
         text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
@@ -172,17 +200,17 @@ public sealed class MarkdownBlockView : Border
         {
             case MarkdownKind.CodeFence:
                 Padding = new Thickness(16, 5, 16, 3);
-                Margin = new Thickness(ContentGutter, 7, ContentGutter, 0);
+                Margin = new Thickness(left, 7, ContentGutter, 0);
                 CornerRadius = new CornerRadius(5, 5, 0, 0);
                 text.FontSize = 11;
                 text.SetResourceReference(TextBlock.ForegroundProperty, "MutedTextBrush");
                 var language = line.Text.Trim().TrimStart('`', '~').Trim();
-                text.Text = language.Length == 0 ? "code" : language;
+                text.Text = language.Length == 0 ? "code" : language == "---" ? "front matter" : language;
                 break;
             case MarkdownKind.CodeFenceEnd:
                 // The closing fence just finishes the block with a little breathing room.
                 Padding = new Thickness(0);
-                Margin = new Thickness(ContentGutter, 0, ContentGutter, 7);
+                Margin = new Thickness(left, 0, ContentGutter, 7);
                 CornerRadius = new CornerRadius(0, 0, 5, 5);
                 Child = new Border { Height = 8 };
                 return;
@@ -190,7 +218,7 @@ public sealed class MarkdownBlockView : Border
                 Padding = new Thickness(16, 0, 16, 0);
                 text.FontSize = 13;
                 text.LineHeight = 20;
-                text.Text = line.Kind == MarkdownKind.IndentedCode ? StripCodeIndent(line.Text) : ExpandTabs(line.Text);
+                text.Text = line.Text;
                 break;
         }
         Child = text;
@@ -198,7 +226,7 @@ public sealed class MarkdownBlockView : Border
 
     private void RenderTable(DocumentLineItem item, bool highlighted)
     {
-        var line = item.Line;
+        var line = item.ReadLine();
         var layout = item.Owner.GetTableLayout(item.Index);
         var header = line.Kind == MarkdownKind.TableHeader;
         var cells = MarkdownTableParser.ParseRow(line.Text);
@@ -259,39 +287,7 @@ public sealed class MarkdownBlockView : Border
 
     private static bool IsSearchHit(DocumentLineItem item) =>
         !string.IsNullOrWhiteSpace(item.Owner.SearchQuery) &&
-        item.Line.Text.Contains(item.Owner.SearchQuery, StringComparison.OrdinalIgnoreCase);
-
-    private static int LeadingColumns(string text)
-    {
-        var columns = 0;
-        foreach (var ch in text)
-        {
-            if (ch == ' ') columns++;
-            else if (ch == '\t') columns += 4 - columns % 4;
-            else break;
-        }
-        return columns;
-    }
-
-    private static string StripCodeIndent(string text)
-    {
-        var expanded = ExpandTabs(text);
-        var remove = 0;
-        while (remove < 4 && remove < expanded.Length && expanded[remove] == ' ') remove++;
-        return expanded[remove..];
-    }
-
-    private static string ExpandTabs(string text)
-    {
-        if (!text.Contains('\t')) return text;
-        var result = new System.Text.StringBuilder(text.Length + 16);
-        foreach (var ch in text)
-        {
-            if (ch == '\t') result.Append(' ', 4 - result.Length % 4);
-            else result.Append(ch);
-        }
-        return result.ToString();
-    }
+        item.ReadLine().Text.Contains(item.Owner.SearchQuery, StringComparison.OrdinalIgnoreCase);
 
     private static string Normalize(MarkdownLine line)
     {
@@ -301,16 +297,16 @@ public sealed class MarkdownBlockView : Border
         return line.Kind switch
         {
             MarkdownKind.Quote => trimmed.TrimStart('>', ' '),
-            MarkdownKind.Bullet => trimmed.Length > 2 ? trimmed[2..] : string.Empty,
-            MarkdownKind.Task => trimmed.Length > 6 ? trimmed[6..] : string.Empty,
+            MarkdownKind.Bullet => trimmed.Length > 2 ? trimmed[2..].TrimStart() : string.Empty,
+            MarkdownKind.Task => trimmed[(trimmed.IndexOf(']') + 1)..].TrimStart(),
             _ => trimmed
         };
     }
 
     private static bool IsCompletedTask(string text)
     {
-        var trimmed = text.TrimStart();
-        return trimmed.Length > 4 && trimmed[3] is 'x' or 'X';
+        var box = text.IndexOf('[') + 1;
+        return box > 0 && box < text.Length && text[box] is 'x' or 'X';
     }
 }
 

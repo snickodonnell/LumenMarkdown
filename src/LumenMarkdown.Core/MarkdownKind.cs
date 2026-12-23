@@ -24,4 +24,5 @@ public enum MarkdownKind : byte
     IndentedCode
 }
 
-public readonly record struct MarkdownLine(MarkdownKind Kind, string Text);
+/// <param name="ListIndent">0 outside lists; otherwise one more than the column of the owning list marker.</param>
+public readonly record struct MarkdownLine(MarkdownKind Kind, string Text, int ListIndent = 0);

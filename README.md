@@ -14,7 +14,7 @@ A dependency-free, native Windows Markdown reader focused on fast startup and ve
 - A lightweight heading outline (`Ctrl+Shift+O`) with one-click section jumps.
 - Session restoration for open tabs, active tab, scroll positions, window bounds, and theme.
 - Tab navigation with `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+1`–`Ctrl+9`, and middle-click close.
-- Relative Markdown links, local-file links, and same-document heading anchors.
+- Relative Markdown links, local-file links, and same-document heading anchors. Links open documents, never programs or scripts.
 - Automatic external-file reload with a brief, unobtrusive update toast.
 - Adaptive horizontal scrolling for wide tables and long code lines.
 - Single-instance Explorer integration: additional files open as tabs in the existing window.
@@ -28,8 +28,11 @@ A dependency-free, native Windows Markdown reader focused on fast startup and ve
 ```powershell
 dotnet build LumenMarkdown.slnx -c Release
 dotnet run --project tests/LumenMarkdown.Tests -c Release
+dotnet run --project tests/LumenMarkdown.UiTests -c Release
 dotnet publish src/LumenMarkdown/LumenMarkdown.csproj -c Release -r win-x64 --self-contained false -p:DebugType=None -o dist
 ```
+
+The UI tests drive the real window on a hidden Windows desktop, so nothing appears on screen or takes keyboard focus. Add scenario names to run only those, or `--keep` to keep the logs and screenshots.
 
 The deployed reader is about 437 KB including the multi-resolution icon, and uses the installed .NET Windows Desktop runtime.
 

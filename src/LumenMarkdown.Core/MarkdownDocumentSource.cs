@@ -3,117 +3,77 @@ using System.Text;
 
 namespace LumenMarkdown.Core;
 
+/// <summary>A document as an indexed list of display blocks whose text is decoded on demand.</summary>
 public abstract class MarkdownDocumentSource : IDisposable
 {
-    public abstract int Count { get; }
-    public abstract long SizeBytes { get; }
-    public virtual int CachedLineCount => 0;
-    public virtual long CachedTextCharacters => 0;
-    public abstract MarkdownLine GetLine(int index);
-    public abstract void Dispose();
-
-    public static async Task<MarkdownDocumentSource> OpenAsync(
-        string path,
-        IProgress<double>? progress = null,
-        CancellationToken cancellationToken = default)
-    {
-        var info = new FileInfo(path);
-        if (!info.Exists) throw new FileNotFoundException("Markdown file not found.", path);
-
-        await using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
-            4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var bom = new byte[4];
-        var read = await probe.ReadAsync(bom, cancellationToken).ConfigureAwait(false);
-
-        if (read >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
-            return await MemoryMarkdownSource.OpenAsync(path, info.Length, progress, cancellationToken).ConfigureAwait(false);
-
-        var bomLength = read >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF ? 3 : 0;
-        return await Utf8FileMarkdownSource.OpenAsync(path, info.Length, bomLength, progress, cancellationToken).ConfigureAwait(false);
-    }
-}
-
-internal readonly record struct LineDescriptor(long Offset, int Length, MarkdownKind Kind);
-
-internal sealed class Utf8FileMarkdownSource : MarkdownDocumentSource
-{
-    private const int ReadAheadLines = 128;
+    private const int ReadAheadBlocks = 128;
     private const int MaxReadAheadBytes = 1024 * 1024;
-    private const int MaxCachedLines = 2048;
+    private const int MaxCachedBlocks = 2048;
     private const int MaxCachedCharacters = 4 * 1024 * 1024;
-    private readonly string _path;
-    private readonly LineDescriptor[] _lines;
-    private readonly Dictionary<int, string> _lineCache = [];
+    private readonly BlockDescriptor[] _blocks;
+    private readonly Dictionary<int, string> _cache = [];
     private readonly Queue<int> _cacheOrder = [];
     private readonly object _cacheGate = new();
     private long _cachedCharacters;
 
-    private Utf8FileMarkdownSource(string path, long size, LineDescriptor[] lines)
+    private protected MarkdownDocumentSource(long size, MarkdownBlockIndexer index)
     {
         SizeBytes = size;
-        _lines = lines;
-        _path = path;
+        _blocks = index.Complete();
+        LineCount = index.LineCount;
     }
 
-    public override int Count => _lines.Length;
-    public override long SizeBytes { get; }
-    public override int CachedLineCount { get { lock (_cacheGate) return _lineCache.Count; } }
-    public override long CachedTextCharacters { get { lock (_cacheGate) return _cachedCharacters; } }
+    /// <summary>Number of display blocks.</summary>
+    public int Count => _blocks.Length;
+    /// <summary>Number of lines in the source file.</summary>
+    public int LineCount { get; }
+    public long SizeBytes { get; }
+    public int CachedLineCount { get { lock (_cacheGate) return _cache.Count; } }
+    public long CachedTextCharacters { get { lock (_cacheGate) return _cachedCharacters; } }
 
-    public override MarkdownLine GetLine(int index)
+    /// <summary>The kind of a block, without reading its text.</summary>
+    public MarkdownKind KindAt(int index) => _blocks[index].Kind;
+
+    /// <summary>Reads one block. Throws <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/> when the file is unavailable.</summary>
+    public MarkdownLine GetLine(int index)
     {
-        if ((uint)index >= (uint)_lines.Length) throw new ArgumentOutOfRangeException(nameof(index));
-        var descriptor = _lines[index];
-        if (descriptor.Length == 0) return new MarkdownLine(descriptor.Kind, string.Empty);
+        if ((uint)index >= (uint)_blocks.Length) throw new ArgumentOutOfRangeException(nameof(index));
+        var block = _blocks[index];
+        if (block.Length == 0) return new MarkdownLine(block.Kind, string.Empty, block.ListIndent);
 
         lock (_cacheGate)
         {
-            if (_lineCache.TryGetValue(index, out var cached))
-                return new MarkdownLine(descriptor.Kind, cached);
-
-            return new MarkdownLine(descriptor.Kind, LoadBatch(index));
+            if (!_cache.TryGetValue(index, out var text)) text = LoadBatch(index);
+            return new MarkdownLine(block.Kind, text, block.ListIndent);
         }
     }
 
+    /// <summary>Fills the buffer from the given position and returns the bytes read, fewer only at the end of the document.</summary>
+    protected abstract int Read(long offset, Span<byte> buffer);
+
     private string LoadBatch(int requestedIndex)
     {
-        var first = _lines[requestedIndex];
+        var first = _blocks[requestedIndex];
         var endIndex = requestedIndex + 1;
-        while (endIndex < _lines.Length && endIndex - requestedIndex < ReadAheadLines)
-        {
-            var candidate = _lines[endIndex];
-            var candidateEnd = candidate.Offset + candidate.Length;
-            if (candidateEnd - first.Offset > MaxReadAheadBytes) break;
+        while (endIndex < _blocks.Length && endIndex - requestedIndex < ReadAheadBlocks &&
+               _blocks[endIndex].Offset + _blocks[endIndex].Length - first.Offset <= MaxReadAheadBytes)
             endIndex++;
-        }
 
-        var last = _lines[endIndex - 1];
+        var last = _blocks[endIndex - 1];
         var byteCount = checked((int)(last.Offset + last.Length - first.Offset));
-
         var rented = ArrayPool<byte>.Shared.Rent(byteCount);
         try
         {
-            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.RandomAccess);
-            var total = 0;
-            while (total < byteCount)
-            {
-                var read = RandomAccess.Read(stream.SafeFileHandle,
-                    rented.AsSpan(total, byteCount - total), first.Offset + total);
-                if (read == 0) break;
-                total += read;
-            }
-
+            var total = Read(first.Offset, rented.AsSpan(0, byteCount));
             var requestedText = string.Empty;
-            for (var lineIndex = requestedIndex; lineIndex < endIndex; lineIndex++)
+            for (var index = requestedIndex; index < endIndex; index++)
             {
-                var current = _lines[lineIndex];
-                var relativeOffset = checked((int)(current.Offset - first.Offset));
-                var available = Math.Max(0, total - relativeOffset);
-                var length = Math.Min(current.Length, available);
-                var text = length == 0 ? string.Empty : Encoding.UTF8.GetString(rented, relativeOffset, length);
-                AddToCache(lineIndex, text);
-                if (lineIndex == requestedIndex) requestedText = text;
+                var block = _blocks[index];
+                var start = (int)(block.Offset - first.Offset);
+                var length = Math.Clamp(total - start, 0, block.Length);
+                var text = length == 0 ? string.Empty : MarkdownBlockText.Decode(block, rented.AsSpan(start, length));
+                AddToCache(index, text);
+                if (index == requestedIndex) requestedText = text;
             }
             return requestedText;
         }
@@ -123,200 +83,147 @@ internal sealed class Utf8FileMarkdownSource : MarkdownDocumentSource
         }
     }
 
-    private void AddToCache(int lineIndex, string text)
+    private void AddToCache(int index, string text)
     {
-        if (_lineCache.ContainsKey(lineIndex)) return;
-        _lineCache.Add(lineIndex, text);
-        _cacheOrder.Enqueue(lineIndex);
+        if (!_cache.TryAdd(index, text)) return;
+        _cacheOrder.Enqueue(index);
         _cachedCharacters += text.Length;
 
-        while ((_lineCache.Count > MaxCachedLines || _cachedCharacters > MaxCachedCharacters) && _cacheOrder.Count > 1)
+        while ((_cache.Count > MaxCachedBlocks || _cachedCharacters > MaxCachedCharacters) && _cacheOrder.Count > 1)
         {
-            var oldest = _cacheOrder.Dequeue();
-            if (!_lineCache.Remove(oldest, out var removed)) continue;
-            _cachedCharacters -= removed.Length;
+            if (_cache.Remove(_cacheOrder.Dequeue(), out var removed)) _cachedCharacters -= removed.Length;
         }
     }
 
-    public override void Dispose()
+    public void Dispose()
     {
         lock (_cacheGate)
         {
-            _lineCache.Clear();
+            _cache.Clear();
             _cacheOrder.Clear();
             _cachedCharacters = 0;
         }
+        GC.SuppressFinalize(this);
     }
 
-    public static async Task<Utf8FileMarkdownSource> OpenAsync(
-        string path, long size, int bomLength, IProgress<double>? progress, CancellationToken cancellationToken)
+    public static MarkdownDocumentSource FromText(string text)
     {
-        var lines = new List<LineDescriptor>(EstimateLineCapacity(size));
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete, 1024 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        stream.Position = bomLength;
+        var bytes = Encoding.UTF8.GetBytes(text);
+        return new MemoryMarkdownSource(bytes, bytes.Length, IndexAsync(new MemoryStream(bytes), 0, bytes.Length, null, default).GetAwaiter().GetResult());
+    }
 
+    public static async Task<MarkdownDocumentSource> OpenAsync(
+        string path,
+        IProgress<double>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var size = stream.Length;
+        var bom = new byte[3];
+        var read = await stream.ReadAtLeastAsync(bom, bom.Length, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+
+        if (read >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
+        {
+            // UTF-16 files are transcoded once so every document shares the same UTF-8 index.
+            stream.Position = 0;
+            using var reader = new StreamReader(stream, Encoding.Unicode, detectEncodingFromByteOrderMarks: true, bufferSize: 1024 * 1024);
+            var bytes = Encoding.UTF8.GetBytes(await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false));
+            var memoryIndex = await IndexAsync(new MemoryStream(bytes), 0, bytes.Length, progress, cancellationToken).ConfigureAwait(false);
+            return new MemoryMarkdownSource(bytes, size, memoryIndex);
+        }
+
+        var start = read == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF ? 3 : 0;
+        stream.Position = start;
+        var index = await IndexAsync(stream, start, size, progress, cancellationToken).ConfigureAwait(false);
+        return new FileMarkdownSource(path, size, index);
+    }
+
+    private static async Task<MarkdownBlockIndexer> IndexAsync(
+        Stream stream, long position, long size, IProgress<double>? progress, CancellationToken cancellationToken)
+    {
+        var index = new MarkdownBlockIndexer((int)Math.Clamp(size / 64, 16, 2_000_000));
         var buffer = ArrayPool<byte>.Shared.Rent(1024 * 1024);
-        var prefix = new byte[256];
-        var prefixLength = 0;
-        var lineStart = (long)bomLength;
-        var absolute = (long)bomLength;
-        var lastByte = (byte)0;
-        var hasBytes = false;
-        var inCodeFence = false;
-        var inTable = false;
+        var filled = 0;
+        var first = true;
         var nextReport = 8L * 1024 * 1024;
-
         try
         {
-            int read;
-            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+            while (true)
             {
-                for (var i = 0; i < read; i++, absolute++)
+                if (filled == buffer.Length)
                 {
-                    var value = buffer[i];
-                    if (value == (byte)'\n')
-                    {
-                        var rawLength = absolute - lineStart;
-                        var length = checked((int)(rawLength - (lastByte == (byte)'\r' ? 1 : 0)));
-                        var kind = MarkdownClassifier.Classify(prefix.AsSpan(0, prefixLength), ref inCodeFence);
-                        AddDescriptor(lines, new LineDescriptor(lineStart, length, kind), ref inTable);
-                        lineStart = absolute + 1;
-                        prefixLength = 0;
-                        hasBytes = false;
-                        lastByte = 0;
-                    }
-                    else
-                    {
-                        if (prefixLength < prefix.Length) prefix[prefixLength++] = value;
-                        lastByte = value;
-                        hasBytes = true;
-                    }
+                    // One line is longer than the buffer; tables and fences need to see all of it.
+                    var larger = ArrayPool<byte>.Shared.Rent(checked(buffer.Length * 2));
+                    buffer.AsSpan(0, filled).CopyTo(larger);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = larger;
                 }
 
-                if (absolute >= nextReport)
+                var read = await stream.ReadAsync(buffer.AsMemory(filled), cancellationToken).ConfigureAwait(false);
+                if (read == 0) break;
+                filled += read;
+                if (first) index.ExpectFrontMatter(MarkdownSyntax.FrontMatterLines(buffer.AsSpan(0, filled)));
+                first = false;
+
+                var consumed = AddCompleteLines(index, buffer.AsSpan(0, filled), position);
+                buffer.AsSpan(consumed, filled - consumed).CopyTo(buffer);
+                filled -= consumed;
+                position += consumed;
+                if (position >= nextReport)
                 {
-                    progress?.Report(size == 0 ? 1 : Math.Min(1, (double)absolute / size));
-                    nextReport = absolute + 8L * 1024 * 1024;
+                    progress?.Report(Math.Min(1, (double)position / size));
+                    nextReport = position + 8L * 1024 * 1024;
                 }
             }
-
-            if (hasBytes || lineStart < size)
-            {
-                var rawLength = absolute - lineStart;
-                var length = checked((int)(rawLength - (lastByte == (byte)'\r' ? 1 : 0)));
-                var kind = MarkdownClassifier.Classify(prefix.AsSpan(0, prefixLength), ref inCodeFence);
-                AddDescriptor(lines, new LineDescriptor(lineStart, length, kind), ref inTable);
-            }
-            else if (size == bomLength)
-            {
-                lines.Add(new LineDescriptor(bomLength, 0, MarkdownKind.Blank));
-            }
+            if (filled > 0) index.AddLine(TrimCarriageReturn(buffer.AsSpan(0, filled)), position);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
-
-        FinalizePendingTable(lines, inTable);
         progress?.Report(1);
-        return new Utf8FileMarkdownSource(path, size, lines.ToArray());
+        return index;
     }
 
-    private static int EstimateLineCapacity(long size) => (int)Math.Clamp(size / 64, 16, 2_000_000);
-
-    private static void AddDescriptor(List<LineDescriptor> lines, LineDescriptor descriptor, ref bool inTable)
+    private static int AddCompleteLines(MarkdownBlockIndexer index, ReadOnlySpan<byte> buffer, long position)
     {
-        if (descriptor.Kind == MarkdownKind.TableDelimiter)
+        var start = 0;
+        while (buffer[start..].IndexOf((byte)'\n') is >= 0 and var length)
         {
-            if (!inTable && lines.Count > 0 && lines[^1].Kind == MarkdownKind.Table)
-            {
-                lines[^1] = lines[^1] with { Kind = MarkdownKind.TableHeader };
-                inTable = true;
-            }
-            else descriptor = descriptor with { Kind = MarkdownKind.Paragraph };
+            index.AddLine(TrimCarriageReturn(buffer.Slice(start, length)), position + start);
+            start += length + 1;
         }
-        else if (descriptor.Kind != MarkdownKind.Table)
-        {
-            FinalizePendingTable(lines, inTable);
-            inTable = false;
-        }
-        else if (!inTable)
-        {
-            FinalizePendingTable(lines, false);
-        }
-        lines.Add(descriptor);
+        return start;
     }
 
-    private static void FinalizePendingTable(List<LineDescriptor> lines, bool inTable)
+    private static ReadOnlySpan<byte> TrimCarriageReturn(ReadOnlySpan<byte> line) =>
+        !line.IsEmpty && line[^1] == (byte)'\r' ? line[..^1] : line;
+}
+
+/// <summary>Reads text from disk on demand. No handle is kept, so other programs can save, replace or delete the file.</summary>
+internal sealed class FileMarkdownSource(string path, long size, MarkdownBlockIndexer index) : MarkdownDocumentSource(size, index)
+{
+    protected override int Read(long offset, Span<byte> buffer)
     {
-        if (!inTable && lines.Count > 0 && lines[^1].Kind == MarkdownKind.Table)
-            lines[^1] = lines[^1] with { Kind = MarkdownKind.Paragraph };
+        using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var read = RandomAccess.Read(handle, buffer[total..], offset + total);
+            if (read == 0) break;
+            total += read;
+        }
+        return total;
     }
 }
 
-internal sealed class MemoryMarkdownSource : MarkdownDocumentSource
+internal sealed class MemoryMarkdownSource(byte[] bytes, long size, MarkdownBlockIndexer index) : MarkdownDocumentSource(size, index)
 {
-    private readonly MarkdownLine[] _lines;
-    private MemoryMarkdownSource(long size, MarkdownLine[] lines) { SizeBytes = size; _lines = lines; }
-    public override int Count => _lines.Length;
-    public override long SizeBytes { get; }
-    public override MarkdownLine GetLine(int index) => _lines[index];
-    public override void Dispose() { }
-
-    public static async Task<MemoryMarkdownSource> OpenAsync(
-        string path, long size, IProgress<double>? progress, CancellationToken cancellationToken)
+    protected override int Read(long offset, Span<byte> buffer)
     {
-        var encoding = await DetectEncodingAsync(path, cancellationToken).ConfigureAwait(false);
-        var lines = new List<MarkdownLine>();
-        var inCode = false;
-        var inTable = false;
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan);
-        using var reader = new StreamReader(input, encoding, detectEncodingFromByteOrderMarks: true, bufferSize: 1024 * 1024);
-        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
-        {
-            var kind = MarkdownClassifier.Classify(line, ref inCode);
-            if (kind == MarkdownKind.TableDelimiter)
-            {
-                if (!inTable && lines.Count > 0 && lines[^1].Kind == MarkdownKind.Table)
-                {
-                    lines[^1] = lines[^1] with { Kind = MarkdownKind.TableHeader };
-                    inTable = true;
-                }
-                else kind = MarkdownKind.Paragraph;
-            }
-            else if (kind != MarkdownKind.Table)
-            {
-                FinalizePendingTable(lines, inTable);
-                inTable = false;
-            }
-            else if (!inTable)
-            {
-                FinalizePendingTable(lines, false);
-            }
-            lines.Add(new MarkdownLine(kind, line));
-            if ((lines.Count & 0x3FFF) == 0) progress?.Report(size == 0 ? 1 : (double)reader.BaseStream.Position / size);
-        }
-        FinalizePendingTable(lines, inTable);
-        if (lines.Count == 0) lines.Add(new MarkdownLine(MarkdownKind.Blank, string.Empty));
-        progress?.Report(1);
-        return new MemoryMarkdownSource(size, lines.ToArray());
-    }
-
-    private static async Task<Encoding> DetectEncodingAsync(string path, CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var bom = new byte[2];
-        var read = await stream.ReadAsync(bom, cancellationToken).ConfigureAwait(false);
-        return read == 2 && bom[0] == 0xFE && bom[1] == 0xFF ? Encoding.BigEndianUnicode : Encoding.Unicode;
-    }
-
-    private static void FinalizePendingTable(List<MarkdownLine> lines, bool inTable)
-    {
-        if (!inTable && lines.Count > 0 && lines[^1].Kind == MarkdownKind.Table)
-            lines[^1] = lines[^1] with { Kind = MarkdownKind.Paragraph };
+        bytes.AsSpan((int)offset, buffer.Length).CopyTo(buffer);
+        return buffer.Length;
     }
 }

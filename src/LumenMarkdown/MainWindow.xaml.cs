@@ -18,6 +18,8 @@ namespace LumenMarkdown;
 public partial class MainWindow : Window
 {
     private readonly ObservableCollection<DocumentTab> _tabs = [];
+    private static readonly TimeSpan[] RetryDelays =
+        new[] { 0.25, 0.5, 1, 2, 4, 5, 5, 5, 5, 5, 5, 5 }.Select(TimeSpan.FromSeconds).ToArray();
     private readonly IReadOnlyList<string> _initialPaths;
     private bool _dark;
     private int _toastGeneration;
@@ -28,7 +30,8 @@ public partial class MainWindow : Window
     public MainWindow(IReadOnlyList<string> initialPaths)
     {
         _session = Settings.LoadSession();
-        _initialPaths = initialPaths.Count > 0 ? initialPaths : _session?.Paths ?? [];
+        _initialPaths = initialPaths;
+        Confirm = ConfirmWithDialog;
         InitializeComponent();
         DocumentTabs.ItemsSource = _tabs;
         _dark = Settings.LoadDarkMode();
@@ -77,12 +80,22 @@ public partial class MainWindow : Window
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (_initialPaths.Count > 0)
-        {
-            await OpenFilesAsync(_initialPaths);
-            if (_session is not null && _tabs.Count > 0 && _session.ActiveIndex >= 0)
-                DocumentTabs.SelectedIndex = Math.Min(_session.ActiveIndex, _tabs.Count - 1);
-        }
+        // Every tab is added before any file is read, so closing the window while files load can't lose the rest of the session.
+        var sessionPaths = _session?.Paths ?? [];
+        var restored = sessionPaths.Where(File.Exists).Select(path => FindTab(path) ?? AddTab(path)).ToList();
+        var opened = _initialPaths.Where(File.Exists).Select(path => FindTab(path) ?? AddTab(path)).ToList();
+
+        var active = opened.LastOrDefault();
+        if (active is null && _session is { } session && session.ActiveIndex >= 0 && session.ActiveIndex < sessionPaths.Length)
+            active = FindTab(sessionPaths[session.ActiveIndex]);
+        active ??= _tabs.FirstOrDefault();
+        if (active is null) return;
+        DocumentTabs.SelectedItem = active;
+        UpdateWindowState();
+
+        // The visible document loads first. Restoring a session doesn't count as opening files, so Recent keeps its order.
+        foreach (var tab in opened.Concat(restored).Distinct().OrderByDescending(tab => ReferenceEquals(tab, active)).ToList())
+            if (_tabs.Contains(tab)) await LoadTabAsync(tab, addToRecent: opened.Contains(tab));
     }
 
     public async Task OpenFilesAsync(IEnumerable<string> paths)
@@ -93,52 +106,88 @@ public partial class MainWindow : Window
     public async Task OpenFileAsync(string path)
     {
         path = Path.GetFullPath(path);
-        var existing = _tabs.FirstOrDefault(tab => string.Equals(tab.Path, path, StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
-        {
-            DocumentTabs.SelectedItem = existing;
-            RecentFiles.Add(path);
-            UpdateWindowState();
-            return;
-        }
+        var tab = FindTab(path);
+        var isNew = tab is null;
+        tab ??= AddTab(path);
+        DocumentTabs.SelectedItem = tab;
+        UpdateWindowState();
+        if (isNew) await LoadTabAsync(tab, addToRecent: true);
+        else RecentFiles.Add(path);
+    }
 
+    private DocumentTab? FindTab(string path) =>
+        _tabs.FirstOrDefault(tab => string.Equals(tab.Path, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase));
+
+    private DocumentTab AddTab(string path)
+    {
         var tab = new DocumentTab(path);
-        if (_session?.ScrollOffsets.TryGetValue(path, out var offset) == true) tab.ScrollOffset = Math.Max(0, offset);
+        // Used once: reopening a file later in this session shouldn't jump to where the last session left it.
+        if (_session?.ScrollOffsets.Remove(tab.Path, out var offset) == true) tab.ScrollOffset = Math.Max(0, offset);
         tab.PropertyChanged += Tab_PropertyChanged;
         tab.ExternalChanged += Tab_ExternalChanged;
         tab.LinkRequested += Tab_LinkRequested;
         _tabs.Add(tab);
-        DocumentTabs.SelectedItem = tab;
-        UpdateWindowState();
+        return tab;
+    }
 
+    /// <summary>
+    /// Opens or reloads a tab's file, waiting for other programs to release it if necessary.
+    /// Returns true when the displayed content changed.
+    /// </summary>
+    private async Task<bool> LoadTabAsync(DocumentTab tab, bool addToRecent = false)
+    {
+        var token = tab.Cancellation.Token;
+        var reloading = tab.Lines is not null;
+        var version = tab.BeginLoad(reloading ? "Reloading…" : "Opening…");
+        bool IsCurrent() => _tabs.Contains(tab) && tab.IsCurrentLoad(version);
         var progress = new Progress<double>(value =>
         {
-            tab.Status = $"Indexing… {value:P0}";
-            if (ReferenceEquals(DocumentTabs.SelectedItem, tab)) StatusText.Text = tab.Status;
+            if (IsCurrent()) tab.Status = $"{(reloading ? "Reloading" : "Indexing")}… {value:P0}";
         });
 
         try
         {
-            var source = await MarkdownDocumentSource.OpenAsync(path, progress, tab.Cancellation.Token);
-            if (!_tabs.Contains(tab) || tab.Cancellation.IsCancellationRequested)
+            for (var attempt = 0; ; attempt++)
             {
-                source.Dispose();
-                return;
-            }
+                try
+                {
+                    var stamp = File.GetLastWriteTimeUtc(tab.Path);
+                    var source = await MarkdownDocumentSource.OpenAsync(tab.Path, progress, token);
+                    if (!IsCurrent())
+                    {
+                        source.Dispose();
+                        return false;
+                    }
 
-            tab.Attach(source);
-            tab.Status = $"{source.Count:N0} lines  ·  {FormatSize(source.SizeBytes)}  ·  {path}";
-            RecentFiles.Add(path);
-            UpdateWindowState();
+                    var changed = tab.Attach(source, stamp);
+                    tab.Status = $"{source.LineCount:N0} lines  ·  {FormatSize(source.SizeBytes)}  ·  {tab.Path}";
+                    if (addToRecent) RecentFiles.Add(tab.Path);
+                    UpdateWindowState();
+                    if (!string.IsNullOrWhiteSpace(tab.SearchQuery)) await RunSearchAsync(tab, tab.SearchQuery, navigateToFirst: false, token);
+                    return changed;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // The watcher reloads the tab if the file comes back.
+                    if (IsCurrent()) tab.Fail("File deleted or moved on disk", "This file was deleted or moved. Parts you haven't viewed yet can't be shown.");
+                    return false;
+                }
+                catch (Exception ex) when (DocumentTab.IsFileUnavailable(ex))
+                {
+                    if (!IsCurrent()) return false;
+                    if (attempt == RetryDelays.Length)
+                    {
+                        tab.Fail("Could not read file", $"This file can't be read: {ex.Message}");
+                        return false;
+                    }
+                    // Most programs hold a file for only a moment while saving, so the first retry is silent.
+                    if (attempt > 0) tab.Fail("Waiting for the file…", "Another program is using this file. Trying again…");
+                }
+                await Task.Delay(RetryDelays[attempt], token);
+                if (!IsCurrent()) return false;
+            }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            if (!_tabs.Contains(tab)) return;
-            tab.Fail("Could not open file");
-            UpdateWindowState();
-            MessageBox.Show(this, ex.Message, "Lumen Markdown", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
+        catch (OperationCanceledException) { return false; }
     }
 
     public void BringToFront()
@@ -257,37 +306,7 @@ public partial class MainWindow : Window
 
     private async void Reload_Click(object sender, RoutedEventArgs e)
     {
-        if (DocumentTabs.SelectedItem is DocumentTab tab) await ReloadTabAsync(tab);
-    }
-
-    private async Task<bool> ReloadTabAsync(DocumentTab tab, bool showError = true)
-    {
-        if (!File.Exists(tab.Path))
-        {
-            tab.Fail("File deleted or moved on disk");
-            UpdateWindowState();
-            return false;
-        }
-        tab.BeginReload();
-        var progress = new Progress<double>(value => tab.Status = $"Reloading… {value:P0}");
-        try
-        {
-            var source = await MarkdownDocumentSource.OpenAsync(tab.Path, progress, tab.Cancellation.Token);
-            if (!_tabs.Contains(tab)) { source.Dispose(); return false; }
-            tab.Attach(source);
-            tab.Status = $"{source.Count:N0} lines  ·  {FormatSize(source.SizeBytes)}  ·  {tab.Path}";
-            RecentFiles.Add(tab.Path);
-            UpdateWindowState();
-            if (!string.IsNullOrWhiteSpace(tab.SearchQuery)) await RunSearchAsync(tab, tab.SearchQuery, navigateToFirst: false);
-            return true;
-        }
-        catch (OperationCanceledException) { return false; }
-        catch (Exception ex)
-        {
-            tab.Fail("Reload failed");
-            if (showError) MessageBox.Show(this, ex.Message, "Lumen Markdown", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return false;
-        }
+        if (DocumentTabs.SelectedItem is DocumentTab tab) await LoadTabAsync(tab);
     }
 
     private void Tab_ExternalChanged(object? sender, EventArgs e)
@@ -295,15 +314,17 @@ public partial class MainWindow : Window
         if (sender is not DocumentTab tab) return;
         Dispatcher.InvokeAsync(async () =>
         {
-            if (_tabs.Contains(tab) && await ReloadTabAsync(tab, showError: false)) ShowToast("File updated");
+            if (_tabs.Contains(tab) && await LoadTabAsync(tab)) ShowToast("File updated");
         });
     }
 
     private void Reveal_Click(object sender, RoutedEventArgs e)
     {
-        if (DocumentTabs.SelectedItem is not DocumentTab tab) return;
-        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{tab.Path}\"") { UseShellExecute = true });
+        if (DocumentTabs.SelectedItem is DocumentTab tab) RevealInExplorer(tab.Path);
     }
+
+    private static void RevealInExplorer(string path) =>
+        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
 
     private void CopyPath_Click(object sender, RoutedEventArgs e)
     {
@@ -339,12 +360,13 @@ public partial class MainWindow : Window
     {
         var index = _tabs.IndexOf(tab);
         if (index < 0) return;
+        var wasSelected = ReferenceEquals(DocumentTabs.SelectedItem, tab);
         tab.PropertyChanged -= Tab_PropertyChanged;
         tab.ExternalChanged -= Tab_ExternalChanged;
         tab.LinkRequested -= Tab_LinkRequested;
         _tabs.RemoveAt(index);
         tab.Dispose();
-        if (_tabs.Count > 0) DocumentTabs.SelectedIndex = Math.Min(index, _tabs.Count - 1);
+        if (wasSelected && _tabs.Count > 0) DocumentTabs.SelectedIndex = Math.Min(index, _tabs.Count - 1);
         UpdateWindowState();
     }
 
@@ -406,11 +428,12 @@ public partial class MainWindow : Window
             e.Handled = true;
             await CopyRawMarkdownAsync(copyTab);
         }
+        else if (IsReadingKey(e) && FindVisualChild<DocumentView>(DocumentTabs) is { } view && view.ScrollByKey(e.Key, Keyboard.Modifiers)) e.Handled = true;
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.F) { e.Handled = true; ShowFind(); }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.O) { e.Handled = true; Open_Click(sender, e); }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.T) { e.Handled = true; Theme_Click(sender, e); }
         else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.S) { e.Handled = true; SaveAs_Click(sender, e); }
-        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.R && DocumentTabs.SelectedItem is DocumentTab reloadTab) { e.Handled = true; _ = ReloadTabAsync(reloadTab); }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.R && DocumentTabs.SelectedItem is DocumentTab reloadTab) { e.Handled = true; _ = LoadTabAsync(reloadTab); }
         else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.E) { e.Handled = true; Reveal_Click(sender, e); }
         else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.O) { e.Handled = true; await ShowOutlineAsync(); }
         else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.Tab) { e.Handled = true; SelectAdjacentTab(-1); }
@@ -423,6 +446,18 @@ public partial class MainWindow : Window
             var index = (int)e.Key - (int)Key.D1;
             if (index < _tabs.Count) DocumentTabs.SelectedIndex = index;
         }
+    }
+
+    /// <summary>Reading keys scroll the document wherever focus is, except where the focused control needs the key itself.</summary>
+    private bool IsReadingKey(KeyEventArgs e)
+    {
+        if (DocumentTabs.SelectedItem is not DocumentTab || OutlinePopup.IsOpen || FileContextMenu.IsOpen) return false;
+        return Keyboard.FocusedElement switch
+        {
+            TextBoxBase => false,
+            ButtonBase or System.Windows.Documents.Hyperlink => e.Key != Key.Space,
+            _ => true
+        };
     }
 
     private async Task CopyRawMarkdownAsync(DocumentTab tab)
@@ -467,10 +502,11 @@ public partial class MainWindow : Window
 
     private async Task RunSearchAsync(DocumentTab tab, string query, bool navigateToFirst, CancellationToken token = default)
     {
-        await tab.SearchAsync(query, token);
+        var completed = await tab.SearchAsync(query, token);
         if (!ReferenceEquals(DocumentTabs.SelectedItem, tab)) return;
         UpdateFindCount(tab);
-        if (navigateToFirst && tab.CurrentSearchLine >= 0) ScrollToLine(tab.CurrentSearchLine);
+        if (!completed) FindCountText.Text = "Unavailable";
+        if (navigateToFirst && tab.CurrentSearchLine >= 0) ScrollToLine(tab.CurrentSearchLine, onlyIfHidden: true);
     }
 
     private void UpdateFindCount(DocumentTab tab)
@@ -495,7 +531,7 @@ public partial class MainWindow : Window
         if (DocumentTabs.SelectedItem is not DocumentTab tab) return;
         var line = tab.MoveSearch(previous);
         UpdateFindCount(tab);
-        if (line >= 0) ScrollToLine(line);
+        if (line >= 0) ScrollToLine(line, onlyIfHidden: true);
     }
 
     private void CloseFind()
@@ -524,6 +560,7 @@ public partial class MainWindow : Window
             OutlineEmptyText.Visibility = headings.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         catch (OperationCanceledException) { }
+        catch (Exception ex) when (DocumentTab.IsFileUnavailable(ex)) { OutlineEmptyText.Text = "This file can't be read right now"; }
     }
 
     private void OutlineList_Click(object sender, MouseButtonEventArgs e)
@@ -533,7 +570,7 @@ public partial class MainWindow : Window
             element = VisualTreeHelper.GetParent(element);
         if (element is ListBoxItem { DataContext: HeadingItem heading })
         {
-            ScrollToLine(heading.LineIndex);
+            ScrollToLine(heading.LineIndex, onlyIfHidden: false);
             OutlinePopup.IsOpen = false;
         }
     }
@@ -552,10 +589,16 @@ public partial class MainWindow : Window
         DocumentTabs.SelectedIndex = (current + direction + _tabs.Count) % _tabs.Count;
     }
 
-    private void ScrollToLine(int line)
+    private void ScrollToLine(int line, bool onlyIfHidden)
     {
-        if (FindVisualChild<DocumentView>(DocumentTabs) is { } view) view.ScrollToLine(line);
+        if (FindVisualChild<DocumentView>(DocumentTabs) is { } view) view.ScrollToLine(line, onlyIfHidden);
     }
+
+    /// <summary>Asks a yes/no question; replaceable so tests never wait on a dialog.</summary>
+    internal Func<string, bool> Confirm { get; set; }
+
+    private bool ConfirmWithDialog(string question) =>
+        MessageBox.Show(this, question, "Lumen Markdown", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
 
     private async void Tab_LinkRequested(DocumentTab tab, string target)
     {
@@ -584,16 +627,25 @@ public partial class MainWindow : Window
                 : Path.IsPathRooted(decodedPath)
                     ? Path.GetFullPath(decodedPath)
                     : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(tab.Path)!, decodedPath));
+            if (MarkdownLinkPolicy.NeedsNetworkConsent(tab.Path, resolved) &&
+                !Confirm($"This link points to another computer on the network:\n\n{resolved}\n\nOpening it sends your Windows sign-in to that computer. Continue?")) return;
             if (!File.Exists(resolved)) { ShowToast("Linked file not found"); return; }
 
-            if (Path.GetExtension(resolved).Equals(".md", StringComparison.OrdinalIgnoreCase) ||
-                Path.GetExtension(resolved).Equals(".markdown", StringComparison.OrdinalIgnoreCase))
+            switch (MarkdownLinkPolicy.ActionFor(resolved))
             {
-                await OpenFileAsync(resolved);
-                if (!string.IsNullOrEmpty(fragment) && DocumentTabs.SelectedItem is DocumentTab linkedTab)
-                    await NavigateToHeadingAsync(linkedTab, fragment);
+                case LinkedFileAction.OpenInReader:
+                    await OpenFileAsync(resolved);
+                    if (!string.IsNullOrEmpty(fragment) && DocumentTabs.SelectedItem is DocumentTab linkedTab)
+                        await NavigateToHeadingAsync(linkedTab, fragment);
+                    break;
+                case LinkedFileAction.OpenWithDefaultApp:
+                    Process.Start(new ProcessStartInfo(resolved) { UseShellExecute = true });
+                    break;
+                default:
+                    if (Confirm($"This link points to a file that could run a program, so Lumen Markdown won't open it:\n\n{resolved}\n\nShow it in File Explorer instead?"))
+                        RevealInExplorer(resolved);
+                    break;
             }
-            else Process.Start(new ProcessStartInfo(resolved) { UseShellExecute = true });
         }
         catch { ShowToast("Could not open link"); }
     }
@@ -605,7 +657,7 @@ public partial class MainWindow : Window
         var heading = headings.FirstOrDefault(item => item.Slug.Equals(slug, StringComparison.OrdinalIgnoreCase));
         if (heading is null) { ShowToast("Heading not found"); return; }
         if (!ReferenceEquals(DocumentTabs.SelectedItem, tab)) DocumentTabs.SelectedItem = tab;
-        ScrollToLine(heading.LineIndex);
+        ScrollToLine(heading.LineIndex, onlyIfHidden: false);
     }
 
     private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject

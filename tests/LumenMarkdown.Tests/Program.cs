@@ -5,23 +5,87 @@ using LumenMarkdown.Core;
 var failures = new List<string>();
 void Check(bool condition, string name) { if (!condition) failures.Add(name); }
 
-var inCode = false;
-Check(MarkdownClassifier.Classify("# Heading", ref inCode) == MarkdownKind.Heading1, "h1 classification");
-Check(MarkdownClassifier.Classify("### Heading", ref inCode) == MarkdownKind.Heading3, "h3 classification");
-Check(MarkdownClassifier.Classify("- [x] done", ref inCode) == MarkdownKind.Task, "task classification");
-Check(MarkdownClassifier.Classify("42. item", ref inCode) == MarkdownKind.Numbered, "numbered classification");
-Check(MarkdownClassifier.Classify("---", ref inCode) == MarkdownKind.Rule, "rule classification");
-Check(MarkdownClassifier.Classify("```csharp", ref inCode) == MarkdownKind.CodeFence && inCode, "open fence");
-Check(MarkdownClassifier.Classify("# not a heading", ref inCode) == MarkdownKind.Code, "fenced code");
-Check(MarkdownClassifier.Classify("    indented inside fence", ref inCode) == MarkdownKind.Code, "fenced code keeps indentation kind");
-Check(MarkdownClassifier.Classify("```", ref inCode) == MarkdownKind.CodeFenceEnd && !inCode, "close fence");
-Check(MarkdownClassifier.Classify("    indented code", ref inCode) == MarkdownKind.IndentedCode, "indented code");
-Check(MarkdownClassifier.Classify("\tindented by tab", ref inCode) == MarkdownKind.IndentedCode, "tab-indented code");
-Check(MarkdownClassifier.Classify("    - nested bullet", ref inCode) == MarkdownKind.Bullet, "nested bullet");
-Check(MarkdownClassifier.Classify("    2. nested number", ref inCode) == MarkdownKind.Numbered, "nested numbered");
-Check(MarkdownClassifier.Classify("      ", ref inCode) == MarkdownKind.Blank, "whitespace-only line is blank");
-Check(MarkdownClassifier.Classify("Name | Value", ref inCode) == MarkdownKind.Table, "table without outer pipes");
-Check(MarkdownClassifier.Classify("| :--- | ---: |", ref inCode) == MarkdownKind.TableDelimiter, "table delimiter classification");
+// Compares the displayed blocks of a document with "Kind" or "Kind:text" expectations.
+void Blocks(string name, string markdown, params string[] expected)
+{
+    foreach (var newline in new[] { "\n", "\r\n" })
+    {
+        using var source = MarkdownDocumentSource.FromText(markdown.Replace("\n", newline));
+        var actual = Enumerable.Range(0, source.Count).Select(source.GetLine).ToArray();
+        var matches = actual.Length == expected.Length && actual.Zip(expected).All(pair =>
+            pair.Second.Split(':', 2) is var parts && pair.First.Kind.ToString() == parts[0] && (parts.Length == 1 || pair.First.Text == parts[1]));
+        if (!matches) failures.Add($"{name}{(newline.Length == 2 ? " (CRLF)" : "")}: got [{string.Join(" | ", actual.Select(line => $"{line.Kind}:{line.Text}"))}]");
+    }
+}
+
+// Single lines
+Blocks("headings", "# One\n### Three", "Heading1", "Heading3");
+Blocks("heading needs a space", "#hashtag", "Paragraph");
+Blocks("task, numbered, rule", "- [x] done\n42. item\n\n---", "Task", "Numbered", "Blank", "Rule");
+Blocks("spaced rules are not bullets", "* * *\n- - -\n___", "Rule", "Rule", "Rule");
+Blocks("indented code", "    code\n\n\tby tab", "IndentedCode:code", "Blank", "IndentedCode:by tab");
+Blocks("whitespace-only line is blank", "      ", "Blank");
+Blocks("empty document", "", "Blank");
+
+// Fences
+Blocks("fence", "```csharp\n# not a heading\n    indented\n\n```\nafter", "CodeFence", "Code:# not a heading", "Code:    indented", "Code", "CodeFenceEnd", "Paragraph:after");
+Blocks("longer fence contains shorter one", "````md\n```js\nx\n```\n````\n# After", "CodeFence", "Code:```js", "Code:x", "Code:```", "CodeFenceEnd", "Heading1");
+Blocks("tilde fence contains backticks", "~~~\n```\nx\n~~~\n# After", "CodeFence", "Code:```", "Code:x", "CodeFenceEnd", "Heading1");
+Blocks("closing fence has no label", "```\n```js\n```\n# After", "CodeFence", "Code:```js", "CodeFenceEnd", "Heading1");
+Blocks("inline triple backticks", "```inline``` text\n\n# After", "Paragraph", "Blank", "Heading1");
+
+// Paragraphs
+Blocks("wrapped paragraph", "one **two\nthree** four\n  five\n\nnext", "Paragraph:one **two three** four five", "Blank", "Paragraph:next");
+Blocks("hard breaks", "a  \nb\\\nc", "Paragraph:a\nb\nc");
+Blocks("blocks end a paragraph", "text\n# H\ntext\n- b\n\ntext\n> q\n\ntext\n```\nx\n```", "Paragraph:text", "Heading1", "Paragraph:text", "Bullet", "Blank",
+    "Paragraph:text", "Quote", "Blank", "Paragraph:text", "CodeFence", "Code", "CodeFenceEnd");
+Blocks("indented line continues a paragraph", "text\n      more", "Paragraph:text more");
+Blocks("a number does not start a list mid-paragraph", "in the year\n1985. It was", "Paragraph:in the year 1985. It was");
+Blocks("underlined headings", "A title\n===\n\nSub\n---\ntext", "Heading1:A title", "Blank", "Heading2:Sub", "Paragraph:text");
+Blocks("HTML lines and link definitions stay separate", "<details>\n<summary>x</summary>\n\n[a]: http://a\n[b]: http://b", "Paragraph", "Paragraph", "Blank", "Paragraph", "Paragraph");
+Blocks("front matter", "---\ntitle: x\ntags: y\n---\n# H", "CodeFence", "Code:title: x", "Code:tags: y", "CodeFenceEnd", "Heading1");
+Blocks("opening rule is not front matter", "---\nplain text\n\n# H", "Rule", "Paragraph", "Blank", "Heading1");
+
+// Lists
+Blocks("wrapped item", "- one\n  two\nthree\n- four", "Bullet:- one two three", "Bullet:- four");
+Blocks("nested items", "- a\n    - b\n    2. c", "Bullet", "Bullet", "Numbered");
+Blocks("parenthesis numbers", "1) a\n2) b", "Numbered", "Numbered");
+Blocks("item paragraph is not code", "1. First\n\n    More\n\n2. Second", "Numbered", "Blank", "Paragraph", "Blank", "Numbered");
+Blocks("code inside an item", "- a\n\n      code\n\nout", "Bullet", "Blank", "IndentedCode:code", "Blank", "Paragraph:out");
+Blocks("fence inside an item", "1. a\n\n   ```\n   x\n     y\n   ```\n2. b", "Numbered", "Blank", "CodeFence", "Code:x", "Code:  y", "CodeFenceEnd", "Numbered");
+using (var list = MarkdownDocumentSource.FromText("- a\n  - b\n\n    more b\n\nout"))
+    Check(new[] { 0, 1, 3, 5 }.Select(index => list.GetLine(index).ListIndent).SequenceEqual([1, 3, 3, 0]), "list indentation follows the item");
+
+// Quotes
+Blocks("wrapped quote", "> a\n> b\nlazy", "Quote:> a b lazy");
+Blocks("quote structure", "> [!NOTE]\n> text\n> more\n> - item\n>\n> last", "Quote:> [!NOTE]", "Quote:> text more", "Quote:> - item", "Quote:>", "Quote:> last");
+Blocks("quoted code keeps its lines", "> ```\n> a\n> b\n> ```\n> text", "Quote", "Quote:> a", "Quote:> b", "Quote", "Quote:> text");
+
+// Tables
+Blocks("table", "| A | B |\n| --- | ---: |\n| 1 | 2 |\n\nend", "TableHeader", "TableDelimiter", "Table", "Blank", "Paragraph");
+Blocks("table without outer pipes", "A | B\n-|-\n1 | 2", "TableHeader", "TableDelimiter", "Table");
+Blocks("short dashes", "|A|B|\n|--|:-:|\n|1|2|", "TableHeader", "TableDelimiter", "Table");
+Blocks("single column", "| A |\n| --- |\n| 1 |", "TableHeader", "TableDelimiter", "Table");
+Blocks("prose with a pipe", "this | that\nand more", "Paragraph:this | that and more");
+Blocks("prose with a pipe inside a paragraph", "one\ntwo | three\nfour", "Paragraph:one two | three four");
+Blocks("table directly after a paragraph", "text\n| A |\n|---|\n| 1 |", "Paragraph:text", "TableHeader", "TableDelimiter", "Table");
+Blocks("long first cell", $"| A | B |\n| --- | --- |\n| {new string('x', 300)} | y |\n| c | d |", "TableHeader", "TableDelimiter", "Table", "Table");
+Blocks("very wide table", $"|{string.Concat(Enumerable.Repeat(" name |", 90))}\n|{string.Concat(Enumerable.Repeat("--|", 90))}\n| x |", "TableHeader", "TableDelimiter", "Table");
+
+// Links never start programs
+foreach (var (path, action) in new[]
+         {
+             (@"C:\a\b.md", LinkedFileAction.OpenInReader), (@"C:\a\B.MARKDOWN", LinkedFileAction.OpenInReader),
+             (@"C:\a\b.pdf", LinkedFileAction.OpenWithDefaultApp), (@"C:\a\b.png", LinkedFileAction.OpenWithDefaultApp),
+             (@"C:\a\b.exe", LinkedFileAction.RevealOnly), (@"C:\a\b.cmd", LinkedFileAction.RevealOnly), (@"C:\a\b.pdf.lnk", LinkedFileAction.RevealOnly),
+             (@"C:\a\b.html", LinkedFileAction.RevealOnly), (@"C:\a\b.docm", LinkedFileAction.RevealOnly), (@"C:\a\LICENSE", LinkedFileAction.RevealOnly)
+         })
+    Check(MarkdownLinkPolicy.ActionFor(path) == action, $"link action for {path}");
+Check(MarkdownLinkPolicy.NeedsNetworkConsent(@"C:\a.md", @"\\server\share\b.md"), "network link from a local file asks first");
+Check(MarkdownLinkPolicy.NeedsNetworkConsent(@"\\one\share\a.md", @"\\two\share\b.md"), "link to another server asks first");
+Check(!MarkdownLinkPolicy.NeedsNetworkConsent(@"\\one\share\a.md", @"\\one\share\docs\b.md"), "link within the same share");
+Check(!MarkdownLinkPolicy.NeedsNetworkConsent(@"C:\a.md", @"D:\b.md"), "local link");
+
 Check(MarkdownTableParser.ParseRow("| one \\| two | `a|b` |").SequenceEqual(["one | two", "`a|b`"]), "table escaped and code pipes");
 Check(MarkdownTableParser.GetAlignments("| :--- | ---: | :---: |").SequenceEqual([
     MarkdownColumnAlignment.Left, MarkdownColumnAlignment.Right, MarkdownColumnAlignment.Center]), "table alignments");
@@ -40,6 +104,7 @@ var temp = Path.Combine(Path.GetTempPath(), $"lumen-{Guid.NewGuid():N}.md");
 var tempCopy = temp + ".copy.md";
 var tableTemp = temp + ".table.md";
 var rawTextTemp = temp + ".raw.md";
+var utf16Temp = temp + ".utf16.md";
 try
 {
     const string rawMarkdown = "# Raw title\r\n\r\n| **Name** | [Link](https://example.com) |\r\n| --- | --- |\r\n| `code` | value |\r\n";
@@ -63,6 +128,15 @@ try
         Check(File.ReadAllText(tableTemp).StartsWith("Updated | Value"), "open document permits atomic replacement");
     }
 
+    await File.WriteAllTextAsync(utf16Temp, "# Café\r\n\r\nwrapped\r\ntext\r\n", Encoding.Unicode);
+    using (var utf16 = await MarkdownDocumentSource.OpenAsync(utf16Temp))
+        Check(utf16.LineCount == 4 && utf16.GetLine(0).Text == "# Café" && utf16.GetLine(2).Text == "wrapped text", "UTF-16 document");
+
+    // A line longer than the 1 MB read buffer must survive intact.
+    await File.WriteAllTextAsync(utf16Temp, $"# Start\n{new string('x', 3_000_000)}\n# End", new UTF8Encoding(true));
+    using (var longLine = await MarkdownDocumentSource.OpenAsync(utf16Temp))
+        Check(longLine.Count == 3 && longLine.GetLine(0).Text == "# Start" && longLine.GetLine(1).Text.Length == 3_000_000 && longLine.GetLine(2).Text == "# End", "line longer than the read buffer");
+
     const int lineCount = 1_000_000;
     await using (var writer = new StreamWriter(temp, false, new UTF8Encoding(false), 1024 * 1024))
         for (var i = 0; i < lineCount; i++) await writer.WriteLineAsync(i % 100 == 0 ? $"## Heading {i}" : $"Line {i}: **fast** markdown content for indexing.");
@@ -70,24 +144,25 @@ try
     var timer = Stopwatch.StartNew();
     using var source = await MarkdownDocumentSource.OpenAsync(temp);
     timer.Stop();
-    Check(source.Count == lineCount, "large file line count");
+    Check(source.LineCount == lineCount, "large file line count");
+    Check(source.Count == lineCount / 100 * 2, "each section is a heading and one paragraph");
     Check(source.GetLine(0).Kind == MarkdownKind.Heading2, "first indexed line");
-    Check(source.GetLine(lineCount - 1).Text.StartsWith($"Line {lineCount - 1}"), "random line access");
+    Check(source.GetLine(source.Count - 1).Text is var lastText && lastText.StartsWith($"Line {lineCount - 99}:") && lastText.Contains($"Line {lineCount - 1}:"), "random block access");
     Check(timer.Elapsed < TimeSpan.FromSeconds(15), "large file indexing under 15s");
     Console.WriteLine($"Indexed {source.SizeBytes / 1_048_576d:0.0} MB / {source.Count:N0} lines in {timer.ElapsedMilliseconds:N0} ms");
 
     var scrollTimer = Stopwatch.StartNew();
-    for (var i = 0; i < 250_000; i++) _ = source.GetLine(i);
+    for (var i = 0; i < source.Count; i++) _ = source.GetLine(i);
     scrollTimer.Stop();
     Check(scrollTimer.Elapsed < TimeSpan.FromSeconds(10), "sustained scrolling read under 10s");
     Check(source.CachedLineCount <= 2048, "scroll cache line bound");
     Check(source.CachedTextCharacters <= 4 * 1024 * 1024, "scroll cache memory bound");
-    Console.WriteLine($"Read 250,000 scrolling lines in {scrollTimer.ElapsedMilliseconds:N0} ms; cache {source.CachedLineCount:N0} lines / {source.CachedTextCharacters * 2 / 1_048_576d:0.00} MB UTF-16 text");
+    Console.WriteLine($"Read {source.Count:N0} blocks in {scrollTimer.ElapsedMilliseconds:N0} ms; cache {source.CachedLineCount:N0} lines / {source.CachedTextCharacters * 2 / 1_048_576d:0.00} MB UTF-16 text");
 
     await MarkdownFileOperations.CopyAsync(temp, tempCopy);
     Check(new FileInfo(tempCopy).Length == new FileInfo(temp).Length, "Save As byte length");
     using var copied = await MarkdownDocumentSource.OpenAsync(tempCopy);
-    Check(copied.Count == lineCount, "Save As copied document line count");
+    Check(copied.LineCount == lineCount, "Save As copied document line count");
 }
 finally
 {
@@ -95,11 +170,12 @@ finally
     try { File.Delete(tempCopy); } catch { }
     try { File.Delete(tableTemp); } catch { }
     try { File.Delete(rawTextTemp); } catch { }
+    try { File.Delete(utf16Temp); } catch { }
 }
 
 if (failures.Count > 0)
 {
-    Console.Error.WriteLine("FAILED: " + string.Join(", ", failures));
+    Console.Error.WriteLine("FAILED:\n  " + string.Join("\n  ", failures));
     return 1;
 }
 Console.WriteLine("All Lumen Markdown tests passed.");

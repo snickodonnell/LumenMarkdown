@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -26,19 +27,77 @@ public partial class DocumentView : UserControl
         };
     }
 
-    public void ScrollToLine(int index)
+    /// <summary>
+    /// Scrolls to a block. Headings go to the top of the window; search matches (<paramref name="onlyIfHidden"/>) leave
+    /// the page still when already visible, and otherwise land a third of the way down with some context above.
+    /// </summary>
+    public void ScrollToLine(int index, bool onlyIfHidden)
     {
-        if (index < 0 || index >= LinesList.Items.Count) return;
         _scrollViewer ??= FindVisualChild<ScrollViewer>(LinesList);
-        var horizontalOffset = _scrollViewer?.HorizontalOffset ?? 0;
+        if (_scrollViewer is null || index < 0 || index >= LinesList.Items.Count) return;
+        var generation = ++_restoreGeneration; // A jump replaces any pending scroll restoration.
+        _restoring = false;
+        if (onlyIfHidden && TopOf(index) is { } top && top >= 0 && top + 24 <= _scrollViewer.ViewportHeight) return;
+
+        var horizontalOffset = _scrollViewer.HorizontalOffset;
+        var target = onlyIfHidden ? _scrollViewer.ViewportHeight / 3 : 8;
         LinesList.ScrollIntoView(LinesList.Items[index]);
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (LinesList.ItemContainerGenerator.ContainerFromIndex(index) is FrameworkElement item)
-                item.BringIntoView(new Rect(0, 0, Math.Max(1, item.ActualWidth), Math.Max(1, item.ActualHeight)));
-            _scrollViewer?.ScrollToHorizontalOffset(horizontalOffset);
-        }, DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(() => AlignLine(index, target, horizontalOffset, generation, attempts: 5), DispatcherPriority.Loaded);
     }
+
+    /// <summary>Unseen blocks only have estimated heights, so the position is corrected as real ones are laid out.</summary>
+    private void AlignLine(int index, double target, double horizontalOffset, int generation, int attempts)
+    {
+        if (generation != _restoreGeneration || _scrollViewer is null || index >= LinesList.Items.Count) return;
+        if (TopOf(index) is { } top)
+        {
+            if (Math.Abs(top - target) < 1) return;
+            _scrollViewer.ScrollToVerticalOffset(_scrollViewer.VerticalOffset + top - target);
+        }
+        else LinesList.ScrollIntoView(LinesList.Items[index]);
+        _scrollViewer.ScrollToHorizontalOffset(horizontalOffset);
+        if (attempts > 0)
+            Dispatcher.BeginInvoke(() => AlignLine(index, target, horizontalOffset, generation, attempts - 1), DispatcherPriority.Loaded);
+    }
+
+    private double? TopOf(int index) =>
+        LinesList.ItemContainerGenerator.ContainerFromIndex(index) is FrameworkElement { IsVisible: true } item && item.IsDescendantOf(_scrollViewer)
+            ? item.TranslatePoint(new Point(), _scrollViewer).Y
+            : null;
+
+    /// <summary>Scrolls for the usual reading keys. Returns false when the key isn't one of them.</summary>
+    public bool ScrollByKey(Key key, ModifierKeys modifiers)
+    {
+        _scrollViewer ??= FindVisualChild<ScrollViewer>(LinesList);
+        if (_scrollViewer is null) return false;
+        const double line = 48;
+        var page = Math.Max(line, _scrollViewer.ViewportHeight - line);
+        double? offset = (key, modifiers) switch
+        {
+            (Key.Down, ModifierKeys.None) => _scrollViewer.VerticalOffset + line,
+            (Key.Up, ModifierKeys.None) => _scrollViewer.VerticalOffset - line,
+            (Key.PageDown, ModifierKeys.None) or (Key.Space, ModifierKeys.None) => _scrollViewer.VerticalOffset + page,
+            (Key.PageUp, ModifierKeys.None) or (Key.Space, ModifierKeys.Shift) => _scrollViewer.VerticalOffset - page,
+            (Key.Home, ModifierKeys.None or ModifierKeys.Control) => 0,
+            (Key.End, ModifierKeys.None or ModifierKeys.Control) => double.MaxValue,
+            _ => null
+        };
+        if (offset is not { } value) return false;
+        _restoreGeneration++;
+        _restoring = false;
+        if (value == double.MaxValue) _scrollViewer.ScrollToEnd();
+        else _scrollViewer.ScrollToVerticalOffset(Math.Max(0, value));
+        return true;
+    }
+
+    /// <summary>Lines aren't focusable, so a click would otherwise leave the keyboard wherever it was, such as the find box.</summary>
+    protected override void OnPreviewMouseDown(MouseButtonEventArgs e)
+    {
+        base.OnPreviewMouseDown(e);
+        LinesList.Focus();
+    }
+
+    private void Retry_Click(object sender, RoutedEventArgs e) => (DataContext as DocumentTab)?.RequestReload();
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {

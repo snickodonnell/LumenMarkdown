@@ -41,7 +41,7 @@ public static class MarkdownTableParser
     public static bool IsDelimiterRow(string row)
     {
         var cells = ParseRow(row);
-        return cells.Length >= 2 && cells.All(IsDelimiterCell);
+        return row.Contains('|') && cells.All(IsDelimiterCell);
     }
 
     public static MarkdownColumnAlignment[] GetAlignments(string delimiterRow) =>
@@ -60,7 +60,7 @@ public static class MarkdownTableParser
         var value = cell.Trim();
         if (value.StartsWith(':')) value = value[1..];
         if (value.EndsWith(':')) value = value[..^1];
-        return value.Length >= 3 && value.All(ch => ch == '-');
+        return value.Length >= 1 && value.All(ch => ch == '-');
     }
 
     private static bool IsEscaped(string text, int index)
