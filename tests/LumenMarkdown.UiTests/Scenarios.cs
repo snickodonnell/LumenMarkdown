@@ -15,7 +15,7 @@ internal static class Scenarios
         ["jumps"] = Jumps, ["keyboard"] = Keyboard, ["deleted-file"] = DeletedFile, ["locked-file"] = LockedFile,
         ["links"] = Links, ["tabs"] = Tabs, ["session"] = Session, ["early-close"] = EarlyClose,
         ["large-table"] = LargeTable, ["rendering"] = Rendering, ["selection"] = Selection, ["find"] = FindText,
-        ["many-tabs"] = ManyTabs, ["position"] = Position, ["display-scale"] = DisplayScale, ["single-instance"] = SingleInstance
+        ["many-tabs"] = ManyTabs, ["position"] = Position, ["display-scale"] = DisplayScale, ["single-instance"] = SingleInstance, ["idle"] = Idle, ["outline"] = Outline, ["same-names"] = SameNames, ["zoom"] = Zoom, ["accessibility"] = Accessibility
     };
 
     private static async Task Jumps(TestContext test)
@@ -311,6 +311,143 @@ internal static class Scenarios
         test.Check(strip.HorizontalOffset > offset, "the wheel moves the tab strip", strip.HorizontalOffset);
     }
 
+    private static async Task Idle(TestContext test)
+    {
+        await test.Open(test.WriteLong("idle.md", 200));
+        // .NET keeps optimizing code for several seconds after start-up, so wait for that to end.
+        var history = new List<double>();
+        while (history.Count < 20 && !(history.Count >= 2 && history.TakeLast(2).All(used => used < 30)))
+        {
+            var before = Process.GetCurrentProcess().TotalProcessorTime;
+            await Task.Delay(1500);
+            history.Add((Process.GetCurrentProcess().TotalProcessorTime - before).TotalMilliseconds);
+        }
+        test.Log($"CPU ms per 1.5 s: {string.Join(" ", history.Select(used => $"{used:0}"))}");
+        test.Check(history.Count < 20, "an idle window stops using the processor");
+    }
+
+    private static async Task Outline(TestContext test)
+    {
+        await test.Open(test.WriteLong("long.md", 3000));
+        test.Call("ScrollToLine", 2500);
+        await test.Settle(400);
+        test.Call("Outline_Click", null, null);
+        var list = test.Find<ListBox>("OutlineList");
+        var popup = test.Find<Popup>("OutlinePopup");
+        test.Check(await test.Until(() => (list.SelectedItem as HeadingItem)?.Title == "Section 1250"), "outline opens on the section being read", list.SelectedItem);
+        test.Check(System.Windows.Input.Keyboard.FocusedElement is ListBoxItem { DataContext: HeadingItem }, "outline has the keyboard", System.Windows.Input.Keyboard.FocusedElement);
+        test.Screenshot("outline", (FrameworkElement)popup.Child);
+        Press(Key.Down);
+        await test.Settle();
+        test.Check(list.SelectedItem is HeadingItem { Title: "Section 1300" }, "Down moves to the next heading", list.SelectedItem);
+        Press(Key.Enter);
+        test.Check(await test.Until(() => test.Visible().First is 2599 or 2600) && !popup.IsOpen, "Enter goes to the heading", test.Visible());
+        test.Check(test.Lines.IsKeyboardFocusWithin, "focus returns to the document", System.Windows.Input.Keyboard.FocusedElement);
+        test.Call("Outline_Click", null, null);
+        await test.Until(() => list.SelectedItem is not null && System.Windows.Input.Keyboard.FocusedElement is ListBoxItem);
+        Press(Key.Escape);
+        await test.Settle();
+        test.Check(!popup.IsOpen, "Escape closes the outline");
+
+        void Press(Key key)
+        {
+            var target = (UIElement)System.Windows.Input.Keyboard.FocusedElement;
+            foreach (var routed in new[] { UIElement.PreviewKeyDownEvent, UIElement.KeyDownEvent })
+                target.RaiseEvent(new KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, PresentationSource.FromVisual(target)!, 0, key) { RoutedEvent = routed });
+        }
+    }
+
+    private static async Task SameNames(TestContext test)
+    {
+        string In(string folder, string name)
+        {
+            Directory.CreateDirectory(Path.Combine(test.Folder, folder));
+            return test.Write(Path.Combine(folder, name), "x\n");
+        }
+        await test.Open(In("one", "README.md"), In("two", "readme.md"), In(@"three\docs", "guide.md"), In(@"four\docs", "guide.md"), In("one", "only.md"));
+        var folders = test.Tabs.Items.Cast<DocumentTab>().Select(tab => tab.Folder).ToArray();
+        test.Check(folders is ["one", "two", @"three\docs", @"four\docs", ""], "folders tell same-named tabs apart", string.Join(" | ", folders));
+        test.Screenshot("same-names");
+        test.Call("CloseTab", test.Tabs.Items[0]);
+        test.Check(((DocumentTab)test.Tabs.Items[0]!).Folder == "", "the folder goes away when the name is unique again");
+    }
+
+    private static async Task Zoom(TestContext test)
+    {
+        await test.Open(test.WriteLong("long.md", 3000));
+        test.Call("ScrollToLine", 2500);
+        await test.Settle(400);
+        test.Call("ZoomIn_Click", null, null);
+        test.Call("ZoomIn_Click", null, null);
+        test.Call("ZoomIn_Click", null, null);
+        await test.Settle(400);
+        test.Check(test.Window.Zoom == 1.5, "zooming in three steps", test.Window.Zoom);
+        test.Check(test.Visible().First is 2499 or 2500, "zooming keeps the reader's place", test.Visible());
+        test.Check(test.Scroller.ScrollableWidth < 1, "text wraps to the window when zoomed", test.Scroller.ScrollableWidth);
+        test.Screenshot("zoom");
+        await test.Close();
+        await test.Open();
+        await test.Settle(400);
+        test.Check(test.Window.Zoom == 1.5 && test.Visible().First is 2499 or 2500, "zoom and place survive a restart", $"{test.Window.Zoom}, {test.Visible()}");
+        test.Call("ZoomReset_Click", null, null);
+        await test.Settle();
+        for (var i = 0; i < 9; i++) test.Call("ZoomOut_Click", null, null);
+        test.Check(test.Window.Zoom == 0.5, "zoom stops at the smallest size", test.Window.Zoom);
+    }
+
+    private static async Task Accessibility(TestContext test)
+    {
+        await test.Open(test.Write("a.md", "# Some **bold** title\n\ntext\n"), test.Write("b.md", "# Some **bold** title\n\ntext\n"));
+        test.Find<Border>("FindPanel").Visibility = Visibility.Visible;
+        await test.Settle();
+        var root = (FrameworkElement)test.Window.Content;
+        var buttons = TestContext.Descendants<Button>(root).ToList();
+        test.Check(buttons.Count >= 12, "buttons were found", buttons.Count);
+        foreach (var button in buttons)
+        {
+            var name = Name(button);
+            test.Check(name.Length > 3 && name.All(ch => ch < 128), "button has a spoken name", $"\"{name}\" for {button.Content}");
+        }
+        test.Check(TestContext.Descendants<TabItem>(root).Select(Name).SequenceEqual(["a.md", "b.md"]), "tabs are announced by file name", string.Join(", ", TestContext.Descendants<TabItem>(root).Select(Name)));
+        test.Check(Name(TestContext.Descendants<ListBoxItem>(test.Lines).First()) == "Some bold title", "blocks are announced as text", Name(TestContext.Descendants<ListBoxItem>(test.Lines).First()));
+
+        test.Window.Width = test.Window.MinWidth;
+        await test.Settle();
+        var close = buttons.First(button => Name(button) == "Close");
+        var maximize = buttons.First(button => Name(button) == "Maximize");
+        var open = buttons.First(button => Name(button) == "Open");
+        var outline = buttons.First(button => Name(button) == "Document outline");
+        test.Check(close.TranslatePoint(new Point(close.ActualWidth, 0), root).X <= root.ActualWidth && maximize.IsVisible &&
+            open.TranslatePoint(new Point(open.ActualWidth, 0), root).X <= outline.TranslatePoint(new Point(), root).X, "title bar buttons fit the smallest window", close.TranslatePoint(new Point(close.ActualWidth, 0), root).X);
+        test.Screenshot("smallest");
+
+        foreach (var theme in new[] { "first", "second" })
+        {
+            foreach (var (text, backgrounds) in new[]
+            {
+                ("LinkBrush", new[] { "PageBrush", "SurfaceBrush", "CodeBrush" }),
+                ("MutedTextBrush", ["PageBrush", "SurfaceBrush"]), ("TextBrush", ["PageBrush", "SurfaceBrush", "CodeBrush", "HoverBrush", "MatchBrush"])
+            })
+                foreach (var background in backgrounds)
+                    test.Check(Contrast(text, background) >= 4.5, $"{text} on {background} is readable in the {theme} theme", $"{Contrast(text, background):0.00}:1");
+            test.Log($"link contrast in the {theme} theme: {Contrast("LinkBrush", "PageBrush"):0.00}:1");
+            test.Call("Theme_Click", null, null);
+        }
+
+        static string Name(UIElement element) => System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(element).GetName();
+        double Contrast(string first, string second)
+        {
+            var (a, b) = (Luminance(first), Luminance(second));
+            return (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
+        }
+        double Luminance(string brush)
+        {
+            var color = ((System.Windows.Media.SolidColorBrush)test.Window.FindResource(brush)).Color;
+            static double Channel(byte value) => value / 255.0 is var part && part <= 0.04045 ? part / 12.92 : Math.Pow((part + 0.055) / 1.055, 2.4);
+            return 0.2126 * Channel(color.R) + 0.7152 * Channel(color.G) + 0.0722 * Channel(color.B);
+        }
+    }
+
     private static async Task Position(TestContext test)
     {
         var path = test.WriteLong("long.md", 6000);
@@ -404,6 +541,12 @@ internal static class Scenarios
         test.Screenshot("inline");
         var shown = test.VisibleText();
         test.Check(!shown.Contains("**") && !shown.Contains("<br>") && !shown.Contains("&copy;") && !shown.Contains("hidden comment") && !shown.Contains("[docs]:"), "no raw syntax in inline formatting", shown);
+        await test.Window.OpenFileAsync(test.Write("syntax2.md", SyntaxSample));
+        test.Call("CloseAllTabs_Click", null, null);
+        await test.Settle();
+        test.Screenshot("empty");
+        await test.Window.OpenFileAsync(Path.Combine(test.Folder, "inline.md"));
+        await test.Settle(400);
         test.Check(TestContext.Descendants<Image>(test.Lines).Count() == 1, "local picture is shown", TestContext.Descendants<Image>(test.Lines).Count());
 
         await test.Open(test.Write("syntax.md", SyntaxSample));

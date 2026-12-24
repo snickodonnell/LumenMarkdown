@@ -40,6 +40,8 @@ internal sealed class MarkdownBlockIndexer(int capacity)
 
     public int LineCount { get; private set; }
 
+    public bool HasInvalidUtf8 { get; set; }
+
     /// <summary>Destinations of "[label]: url" definitions, by normalized label.</summary>
     public Dictionary<string, string> References { get; } = [];
 

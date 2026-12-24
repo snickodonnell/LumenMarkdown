@@ -6,6 +6,7 @@ A dependency-free, native Windows Markdown reader focused on fast startup and ve
 
 - File-backed, virtualized rendering: only visible lines are decoded and drawn.
 - Light and dark themes (`Ctrl+T`), remembered between launches.
+- Zoom from 50% to 300% (`Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `Ctrl` and the mouse wheel).
 - Headings, nested emphasis, strikethrough, inline code, links, quotes, nested lists, tasks, rules, tables, and fenced code.
 - Reference links, bare URLs, HTML entities, simple inline HTML, front matter, and local images. Web images stay links, so opening a document never contacts a server.
 - Text selection with the mouse (double-click for a word, triple-click for a paragraph), `Ctrl+C`, `Ctrl+A`, and a Copy link on every code block. `Ctrl+Shift+C` copies the raw Markdown file.
@@ -13,7 +14,9 @@ A dependency-free, native Windows Markdown reader focused on fast startup and ve
 - Drag and drop, `Ctrl+O`, `Home`, and `End` keyboard support.
 - Closable tabs with multi-select Open and multi-file drag and drop.
 - Fast in-document search (`Ctrl+F`) that highlights every match and marks the current one.
-- A lightweight heading outline (`Ctrl+Shift+O`) with one-click section jumps.
+- A lightweight heading outline (`Ctrl+Shift+O`) that opens on the section being read; click a heading, or use the arrow keys and `Enter`.
+- Tabs with the same file name show their folder.
+- UTF-8, UTF-16 and older Windows-1252 files.
 - Session restoration for open tabs, active tab, scroll positions, window bounds, and theme.
 - Tab navigation with `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+1`–`Ctrl+9`, and middle-click close.
 - Relative Markdown links, local-file links, and heading anchors that follow GitHub's rules. Links open documents, never programs or scripts.

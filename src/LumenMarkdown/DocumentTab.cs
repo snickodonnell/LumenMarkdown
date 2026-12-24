@@ -12,6 +12,7 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     private DateTime _sourceStamp;
     private IList? _lines;
     private string _status = "Opening…";
+    private string _folder = string.Empty;
     private string? _problem;
     private bool _isLoading = true;
     private readonly FileSystemWatcher _watcher;
@@ -45,6 +46,9 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
 
     public string Path { get; }
     public string Title { get; }
+    /// <summary>Folder that tells this tab from others with the same file name; empty when the name is enough.</summary>
+    public string Folder { get => _folder; set { if (_folder == value) return; _folder = value; OnPropertyChanged(); OnPropertyChanged(nameof(FullTitle)); } }
+    public string FullTitle => Folder.Length == 0 ? Title : $"{Title} ({Folder})";
     public CancellationTokenSource Cancellation { get; } = new();
     public IList? Lines { get => _lines; private set { _lines = value; OnPropertyChanged(); } }
     public string Status { get => _status; set { _status = value; OnPropertyChanged(); } }
@@ -298,6 +302,8 @@ internal sealed class DocumentLineItem(DocumentTab owner, MarkdownDocumentSource
     public int Index => index;
     public MarkdownKind Kind => Source.KindAt(Index);
     public MarkdownLine ReadLine() => Owner.ReadLine(Source, Index);
+    /// <summary>What screen readers announce for the block.</summary>
+    public override string ToString() => MarkdownDisplay.Text(ReadLine(), Source.References);
     public bool Equals(DocumentLineItem? other) => other is not null && other.Index == Index && ReferenceEquals(other.Source, Source);
     public override bool Equals(object? obj) => Equals(obj as DocumentLineItem);
     public override int GetHashCode() => Index;
@@ -312,4 +318,6 @@ public sealed record ReadingPosition(int Line, double Top)
 internal sealed record HeadingItem(int LineIndex, int Level, string Title, string Slug)
 {
     public string Display => $"{new string(' ', Math.Max(0, Level - 1) * 3)}{Title}";
+    /// <summary>What screen readers announce, and what typing a letter in the outline searches.</summary>
+    public override string ToString() => Title;
 }

@@ -200,6 +200,18 @@ try
     using (var utf16 = await MarkdownDocumentSource.OpenAsync(utf16Temp))
         Check(utf16.LineCount == 4 && utf16.GetLine(0).Text == "# Café" && utf16.GetLine(2).Text == "wrapped text", "UTF-16 document");
 
+    // Windows-1252 files show their accents; a UTF-8 file with one damaged byte stays UTF-8.
+    var ansi = "# Caf\u00E9\r\n\r\nPrice \u20AC5 \u201Cquoted\u201D na\u00EFve"u8.ToArray();
+    ansi = Encoding.Convert(Encoding.UTF8, CodePagesEncodingProvider.Instance.GetEncoding(1252)!, ansi);
+    await File.WriteAllBytesAsync(utf16Temp, ansi);
+    using (var legacy = await MarkdownDocumentSource.OpenAsync(utf16Temp))
+        Check(legacy.GetLine(0).Text == "# Café" && legacy.GetLine(2).Text == "Price €5 “quoted” naïve" && legacy.SizeBytes == ansi.Length, "Windows-1252 document", legacy.GetLine(2).Text);
+    Check((await MarkdownFileOperations.ReadAllTextAsync(utf16Temp)).StartsWith("# Café"), "raw copy of a Windows-1252 document");
+    await File.WriteAllBytesAsync(utf16Temp, [.. "Café naïve "u8, 0xE9, .. " end"u8]);
+    using (var damaged = await MarkdownDocumentSource.OpenAsync(utf16Temp))
+        Check(damaged.GetLine(0).Text == "Café naïve \uFFFD end", "damaged UTF-8 document", damaged.GetLine(0).Text);
+    Check((await MarkdownFileOperations.ReadAllTextAsync(utf16Temp)).StartsWith("Café naïve"), "raw copy of a damaged UTF-8 document");
+
     // A line longer than the 1 MB read buffer must survive intact.
     await File.WriteAllTextAsync(utf16Temp, $"# Start\n{new string('x', 3_000_000)}\n# End", new UTF8Encoding(true));
     using (var longLine = await MarkdownDocumentSource.OpenAsync(utf16Temp))

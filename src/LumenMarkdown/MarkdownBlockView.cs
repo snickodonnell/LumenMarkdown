@@ -242,7 +242,7 @@ public sealed class MarkdownBlockView : Border
                 var language = line.Text.Trim().TrimStart('`', '~').Trim();
                 text.Inlines.Add(new Run((language.Length == 0 ? "code" : language == "---" ? "front matter" : language) + "    "));
                 var copy = new Hyperlink(new Run("Copy")) { ToolTip = "Copy this code block", TextDecorations = null };
-                copy.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+                copy.SetResourceReference(TextElement.ForegroundProperty, "LinkBrush");
                 copy.Click += (_, _) => item.Owner.RequestCodeCopy(item.Index);
                 text.Inlines.Add(copy);
                 break;

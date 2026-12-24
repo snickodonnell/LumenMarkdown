@@ -57,4 +57,5 @@ internal sealed class SessionState
     /// <summary>Left, top, right and bottom of the unmaximized window in physical pixels, which mean the same at any display scale.</summary>
     public int[]? Bounds { get; set; }
     public bool Maximized { get; set; }
+    public double Zoom { get; set; } = 1;
 }

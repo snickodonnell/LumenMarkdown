@@ -32,7 +32,9 @@ public partial class MainWindow : Window
         _session = Settings.LoadSession();
         _initialPaths = initialPaths;
         Confirm = ConfirmWithDialog;
+        if (_session?.Zoom is >= 0.5 and <= 3) Zoom = _session.Zoom;
         InitializeComponent();
+        PreviewMouseWheel += OnPreviewMouseWheel;
         DocumentTabs.ItemsSource = _tabs;
         _dark = Settings.LoadDarkMode();
         ApplyTheme();
@@ -57,8 +59,10 @@ public partial class MainWindow : Window
         var maximized = WindowState == WindowState.Maximized;
         WindowFrame.BorderThickness = maximized ? new Thickness(0) : new Thickness(1);
         WindowFrame.CornerRadius = maximized ? new CornerRadius(0) : new CornerRadius(10);
+
         MaximizeButton.Content = maximized ? "❐" : "□";
         MaximizeButton.ToolTip = maximized ? "Restore" : "Maximize";
+        System.Windows.Automation.AutomationProperties.SetName(MaximizeButton, (string)MaximizeButton.ToolTip);
     }
 
     /// <summary>
@@ -131,7 +135,23 @@ public partial class MainWindow : Window
         tab.LinkRequested += Tab_LinkRequested;
         tab.CodeCopyRequested += Tab_CodeCopyRequested;
         _tabs.Add(tab);
+        UpdateTabFolders();
         return tab;
+    }
+
+    /// <summary>Shows just enough of the folder to tell apart tabs with the same file name.</summary>
+    private void UpdateTabFolders()
+    {
+        foreach (var group in _tabs.GroupBy(tab => tab.Title, StringComparer.OrdinalIgnoreCase))
+        {
+            var tabs = group.ToArray();
+            var folders = tabs.Select(tab => Path.GetDirectoryName(tab.Path)!.Split('\\', StringSplitOptions.RemoveEmptyEntries)).ToArray();
+            var depth = 0;
+            string[] shown;
+            do shown = folders.Select(parts => string.Join('\\', parts.TakeLast(depth))).ToArray();
+            while (shown.Distinct(StringComparer.OrdinalIgnoreCase).Count() < tabs.Length && depth++ < folders.Max(parts => parts.Length));
+            for (var i = 0; i < tabs.Length; i++) tabs[i].Folder = shown[i];
+        }
     }
 
     /// <summary>
@@ -394,6 +414,7 @@ public partial class MainWindow : Window
         tab.CodeCopyRequested -= Tab_CodeCopyRequested;
         _tabs.RemoveAt(index);
         tab.Dispose();
+        UpdateTabFolders();
         if (wasSelected && _tabs.Count > 0) DocumentTabs.SelectedIndex = Math.Min(index, _tabs.Count - 1);
         UpdateWindowState();
     }
@@ -435,23 +456,61 @@ public partial class MainWindow : Window
         EmptyState.Visibility = _tabs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         DocumentTabs.Visibility = _tabs.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (_tabs.Count == 0 && FindPanel.Visibility == Visibility.Visible) CloseFind();
-        FileTitle.Text = active?.Title ?? "Lumen Markdown";
+        FileTitle.Text = active?.FullTitle ?? "Lumen Markdown";
         StatusText.Text = active?.Status ?? "Ready";
         Title = active is null
             ? "Lumen Markdown"
             : _tabs.Count > 1
-                ? $"{active.Title} — Lumen Markdown ({_tabs.Count} tabs)"
-                : $"{active.Title} — Lumen Markdown";
+                ? $"{active.FullTitle} — Lumen Markdown ({_tabs.Count} tabs)"
+                : $"{active.FullTitle} — Lumen Markdown";
+    }
+
+    private static readonly double[] ZoomLevels = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+    private int _wheelDelta;
+
+    /// <summary>Document scale, shared by every tab and remembered between launches.</summary>
+    public double Zoom { get; private set; } = 1;
+
+    private void ZoomIn_Click(object sender, RoutedEventArgs e) => SetZoom(ZoomLevels.FirstOrDefault(level => level > Zoom + 0.001, ZoomLevels[^1]));
+    private void ZoomOut_Click(object sender, RoutedEventArgs e) => SetZoom(ZoomLevels.LastOrDefault(level => level < Zoom - 0.001, ZoomLevels[0]));
+    private void ZoomReset_Click(object sender, RoutedEventArgs e) => SetZoom(1);
+
+    private void SetZoom(double zoom)
+    {
+        if (zoom != Zoom)
+        {
+            Zoom = zoom;
+            FindVisualChild<DocumentView>(DocumentTabs)?.SetZoom(zoom);
+        }
+        ShowToast($"Zoom {zoom:P0}");
+    }
+
+    private void OnPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (Keyboard.Modifiers != ModifierKeys.Control) return;
+        e.Handled = true;
+        // Touchpads send many small steps; a full wheel notch is 120.
+        _wheelDelta += e.Delta;
+        if (Math.Abs(_wheelDelta) < 120) return;
+        if (_wheelDelta > 0) ZoomIn_Click(sender, e);
+        else ZoomOut_Click(sender, e);
+        _wheelDelta = 0;
     }
 
     private void Theme_Click(object sender, RoutedEventArgs e) { _dark = !_dark; ApplyTheme(); Settings.SaveDarkMode(_dark); }
+
+    /// <summary>Both themes. Links in the light theme use a darker accent, which stays readable as text (4.5:1).</summary>
+    private static readonly (string Key, string Light, string Dark)[] Colors =
+    [
+        ("PageBrush", "#F7F7F5", "#202123"), ("SurfaceBrush", "#FFFFFF", "#2A2B2E"), ("HoverBrush", "#ECECEA", "#343538"),
+        ("TextBrush", "#202123", "#ECECF1"), ("MutedTextBrush", "#6F7074", "#A9A9B2"), ("SubtleBrush", "#DEDEDA", "#3D3E42"),
+        ("CodeBrush", "#EEEEEA", "#2D2E32"), ("AccentBrush", "#10A37F", "#19C597"), ("LinkBrush", "#0A785D", "#19C597"),
+        ("MatchBrush", "#FFE9A3", "#5C4B12"), ("CurrentMatchBrush", "#FFB13B", "#9A5B00"), ("SelectionBrush", "#4D2968C0", "#59419BFF")
+    ];
+
     private void ApplyTheme()
     {
-        var colors = _dark
-            ? new[] { "#202123", "#2A2B2E", "#343538", "#ECECF1", "#A9A9B2", "#3D3E42", "#2D2E32", "#19C597", "#5C4B12", "#9A5B00", "#59419BFF" }
-            : new[] { "#F7F7F5", "#FFFFFF", "#ECECEA", "#202123", "#6F7074", "#DEDEDA", "#EEEEEA", "#10A37F", "#FFE9A3", "#FFB13B", "#4D2968C0" };
-        var keys = new[] { "PageBrush", "SurfaceBrush", "HoverBrush", "TextBrush", "MutedTextBrush", "SubtleBrush", "CodeBrush", "AccentBrush", "MatchBrush", "CurrentMatchBrush", "SelectionBrush" };
-        for (var i = 0; i < keys.Length; i++) Application.Current.Resources[keys[i]] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i]));
+        foreach (var (key, light, dark) in Colors) Application.Current.Resources[key] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(_dark ? dark : light));
         ThemeButton.Content = _dark ? "☀" : "☾";
     }
 
@@ -469,6 +528,9 @@ public partial class MainWindow : Window
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.C or Key.Insert && !inTextBox) { e.Handled = true; Copy_Click(sender, e); }
         else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.C) { e.Handled = true; CopyRaw_Click(sender, e); }
         else if (IsReadingKey(e) && FindVisualChild<DocumentView>(DocumentTabs) is { } view && view.ScrollByKey(e.Key, Keyboard.Modifiers)) e.Handled = true;
+        else if (Keyboard.Modifiers is ModifierKeys.Control or (ModifierKeys.Control | ModifierKeys.Shift) && e.Key is Key.OemPlus or Key.Add) { e.Handled = true; ZoomIn_Click(sender, e); }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.OemMinus or Key.Subtract) { e.Handled = true; ZoomOut_Click(sender, e); }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.D0 or Key.NumPad0) { e.Handled = true; ZoomReset_Click(sender, e); }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.F) { e.Handled = true; ShowFind(); }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.O) { e.Handled = true; Open_Click(sender, e); }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.T) { e.Handled = true; Theme_Click(sender, e); }
@@ -606,6 +668,15 @@ public partial class MainWindow : Window
             OutlineList.ItemsSource = headings;
             OutlineEmptyText.Text = "No headings in this document";
             OutlineEmptyText.Visibility = headings.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (headings.Count == 0) return;
+            // Start on the section being read, ready for the arrow keys.
+            var block = tab.BlockAtLine(tab.Position.Line);
+            var current = headings.LastOrDefault(heading => heading.LineIndex <= block) ?? headings[0];
+            OutlineList.SelectedItem = current;
+            OutlineList.UpdateLayout();
+            OutlineList.ScrollIntoView(current);
+            OutlineList.UpdateLayout();
+            (OutlineList.ItemContainerGenerator.ContainerFromItem(current) as ListBoxItem)?.Focus();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) when (DocumentTab.IsFileUnavailable(ex)) { OutlineEmptyText.Text = "This file can't be read right now"; }
@@ -616,11 +687,25 @@ public partial class MainWindow : Window
         var element = e.OriginalSource as DependencyObject;
         while (element is not null && element is not ListBoxItem)
             element = VisualTreeHelper.GetParent(element);
-        if (element is ListBoxItem { DataContext: HeadingItem heading })
-        {
-            ScrollToLine(heading.LineIndex);
-            OutlinePopup.IsOpen = false;
-        }
+        if (element is ListBoxItem { DataContext: HeadingItem heading }) GoToHeading(heading);
+    }
+
+    private void OutlineList_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && OutlineList.SelectedItem is HeadingItem heading) { e.Handled = true; GoToHeading(heading); }
+        else if (e.Key == Key.Escape) { e.Handled = true; CloseOutline(); }
+    }
+
+    private void GoToHeading(HeadingItem heading)
+    {
+        ScrollToLine(heading.LineIndex);
+        CloseOutline();
+    }
+
+    private void CloseOutline()
+    {
+        OutlinePopup.IsOpen = false;
+        FindVisualChild<DocumentView>(DocumentTabs)?.FocusDocument();
     }
 
     private void TabHeader_MouseDown(object sender, MouseButtonEventArgs e)
@@ -780,6 +865,7 @@ public partial class MainWindow : Window
             ActivePath = (DocumentTabs.SelectedItem as DocumentTab)?.Path,
             Positions = _tabs.ToDictionary(tab => tab.Path, tab => tab.Position, StringComparer.OrdinalIgnoreCase),
             Bounds = CurrentBounds(),
+            Zoom = Zoom,
             Maximized = WindowState == WindowState.Maximized
         });
         foreach (var tab in _tabs.ToArray())

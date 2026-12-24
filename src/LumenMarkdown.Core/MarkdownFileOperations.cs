@@ -19,6 +19,9 @@ public static class MarkdownFileOperations
             FileShare.ReadWrite | FileShare.Delete, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
         using var reader = new StreamReader(input, System.Text.Encoding.UTF8,
             detectEncodingFromByteOrderMarks: true, bufferSize: BufferSize, leaveOpen: false);
-        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        if (!text.Contains('\uFFFD') || reader.CurrentEncoding is not System.Text.UTF8Encoding || input.Length > LegacyText.MaxBytes) return text;
+        var bytes = await LegacyText.ReadAllBytesAsync(input, cancellationToken).ConfigureAwait(false);
+        return LegacyText.IsWindows1252(bytes) ? LegacyText.Windows1252.GetString(bytes) : text;
     }
 }

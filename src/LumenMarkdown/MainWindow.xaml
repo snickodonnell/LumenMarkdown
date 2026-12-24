@@ -19,6 +19,8 @@
       <Setter Property="Padding" Value="12,7" />
       <Setter Property="Margin" Value="2,0" />
       <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}" />
+
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
@@ -49,7 +51,7 @@
           <Border Width="28" Height="28" CornerRadius="8" Margin="0,0,10,0">
             <Image Source="Assets/LumenMarkdown-128.png" Width="28" Height="28" />
           </Border>
-          <Button x:Name="FileMenuButton" Style="{StaticResource HeaderButton}" Click="FileMenuButton_Click" Content="File  ▾" ToolTip="File commands" Margin="0,0,2,0">
+          <Button x:Name="FileMenuButton" AutomationProperties.Name="File menu" Style="{StaticResource HeaderButton}" Click="FileMenuButton_Click" Content="File  ▾" ToolTip="File commands" Margin="0,0,2,0">
             <Button.ContextMenu>
               <ContextMenu x:Name="FileContextMenu" Opened="FileContextMenu_Opened"
                            Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
@@ -133,6 +135,10 @@
                 <MenuItem x:Name="SelectAllMenu" Header="Select All" InputGestureText="Ctrl+A" Click="SelectAll_Click" />
                 <MenuItem x:Name="CopyRawMenu" Header="Copy Raw Markdown" InputGestureText="Ctrl+Shift+C" Click="CopyRaw_Click" />
                 <Separator />
+                <MenuItem Header="Zoom In" InputGestureText="Ctrl++" Click="ZoomIn_Click" />
+                <MenuItem Header="Zoom Out" InputGestureText="Ctrl+-" Click="ZoomOut_Click" />
+                <MenuItem Header="Actual Size" InputGestureText="Ctrl+0" Click="ZoomReset_Click" />
+                <Separator />
                 <MenuItem x:Name="CloseTabMenu" Header="Close Tab" InputGestureText="Ctrl+W" Click="CloseActiveTab_Click" />
                 <MenuItem x:Name="CloseAllMenu" Header="Close All Tabs" InputGestureText="Ctrl+Shift+W" Click="CloseAllTabs_Click" />
                 <Separator />
@@ -140,18 +146,18 @@
               </ContextMenu>
             </Button.ContextMenu>
           </Button>
-          <Button Style="{StaticResource HeaderButton}" Click="Open_Click" ToolTip="Open Markdown (Ctrl+O)">
+          <Button AutomationProperties.Name="Open" Style="{StaticResource HeaderButton}" Click="Open_Click" ToolTip="Open Markdown (Ctrl+O)">
             <StackPanel Orientation="Horizontal"><TextBlock Text="＋" FontSize="17" Margin="0,-1,5,0" /><TextBlock Text="Open" /></StackPanel>
           </Button>
         </StackPanel>
-        <TextBlock x:Name="FileTitle" Grid.Column="1" Text="Lumen Markdown" FontWeight="SemiBold" FontSize="14"
+        <TextBlock x:Name="FileTitle" Grid.Column="1" Text="Lumen Markdown" FontWeight="SemiBold" FontSize="14" Margin="8,0"
                    Foreground="{DynamicResource MutedTextBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="0,0,7,0" VerticalAlignment="Center">
-          <Button x:Name="OutlineButton" Style="{StaticResource HeaderButton}" Click="Outline_Click" ToolTip="Document outline (Ctrl+Shift+O)" FontSize="18" Content="☷" />
-          <Button x:Name="ThemeButton" Style="{StaticResource HeaderButton}" Click="Theme_Click" ToolTip="Toggle theme (Ctrl+T)" FontSize="16" Content="☾" />
-          <Button Style="{StaticResource WindowButton}" Click="Minimize_Click" Content="—" ToolTip="Minimize" />
+          <Button x:Name="OutlineButton" AutomationProperties.Name="Document outline" Style="{StaticResource HeaderButton}" Click="Outline_Click" ToolTip="Document outline (Ctrl+Shift+O)" FontSize="18" Content="☷" />
+          <Button x:Name="ThemeButton" AutomationProperties.Name="Toggle theme" Style="{StaticResource HeaderButton}" Click="Theme_Click" ToolTip="Toggle theme (Ctrl+T)" FontSize="16" Content="☾" />
+          <Button Style="{StaticResource WindowButton}" Click="Minimize_Click" Content="—" ToolTip="Minimize" AutomationProperties.Name="Minimize" />
           <Button x:Name="MaximizeButton" Style="{StaticResource WindowButton}" Click="Maximize_Click" Content="□" ToolTip="Maximize" />
-          <Button Style="{StaticResource WindowButton}" Click="Close_Click" Content="×" FontSize="18" />
+          <Button Style="{StaticResource WindowButton}" Click="Close_Click" Content="×" FontSize="18" ToolTip="Close" AutomationProperties.Name="Close" />
         </StackPanel>
       </Grid>
 
@@ -172,6 +178,8 @@
           </TabControl.Template>
           <TabControl.ItemContainerStyle>
             <Style TargetType="TabItem">
+              <Setter Property="AutomationProperties.Name" Value="{Binding FullTitle}" />
+              <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}" />
               <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
               <Setter Property="Background" Value="Transparent" />
               <Setter Property="BorderBrush" Value="Transparent" />
@@ -196,9 +204,17 @@
           </TabControl.ItemContainerStyle>
           <TabControl.ItemTemplate>
             <DataTemplate>
-              <StackPanel Orientation="Horizontal" MaxWidth="220" MouseDown="TabHeader_MouseDown">
+              <StackPanel Orientation="Horizontal" MouseDown="TabHeader_MouseDown" ToolTip="{Binding Path}">
                 <TextBlock Text="{Binding Title}" FontSize="13" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" MaxWidth="170" />
-                <Button Content="×" Click="CloseTab_Click" ToolTip="Close tab (Ctrl+W)" Margin="8,0,0,0" Width="19" Height="19" Padding="0" FontSize="14"
+                <TextBlock Text="{Binding Folder}" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" MaxWidth="140"
+                           Margin="7,1,0,0" Foreground="{DynamicResource MutedTextBrush}">
+                  <TextBlock.Style>
+                    <Style TargetType="TextBlock">
+                      <Style.Triggers><DataTrigger Binding="{Binding Folder}" Value=""><Setter Property="Visibility" Value="Collapsed" /></DataTrigger></Style.Triggers>
+                    </Style>
+                  </TextBlock.Style>
+                </TextBlock>
+                <Button Content="×" AutomationProperties.Name="Close tab" FocusVisualStyle="{StaticResource FocusRing}" Click="CloseTab_Click" ToolTip="Close tab (Ctrl+W)" Margin="8,0,0,0" Width="19" Height="19" Padding="0" FontSize="14"
                         Foreground="{DynamicResource MutedTextBrush}" Background="Transparent" BorderThickness="0" Cursor="Hand" />
               </StackPanel>
             </DataTemplate>
@@ -227,15 +243,15 @@
               Padding="8" CornerRadius="9" Background="{DynamicResource SurfaceBrush}"
               BorderBrush="{DynamicResource SubtleBrush}" BorderThickness="1">
         <StackPanel Orientation="Horizontal">
-          <TextBox x:Name="FindBox" Width="220" Height="30" Padding="9,4" VerticalContentAlignment="Center"
+          <TextBox x:Name="FindBox" AutomationProperties.Name="Find in document" Width="220" Height="30" Padding="9,4" VerticalContentAlignment="Center"
                    Background="{DynamicResource PageBrush}" Foreground="{DynamicResource TextBrush}"
                    BorderBrush="{DynamicResource SubtleBrush}" BorderThickness="1"
                    TextChanged="FindBox_TextChanged" KeyDown="FindBox_KeyDown" />
           <TextBlock x:Name="FindCountText" MinWidth="62" Margin="9,0,4,0"
                      Foreground="{DynamicResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" TextAlignment="Center" />
-          <Button Style="{StaticResource HeaderButton}" Content="↑" ToolTip="Previous (Shift+Enter)" Click="FindPrevious_Click" Padding="7,4" />
-          <Button Style="{StaticResource HeaderButton}" Content="↓" ToolTip="Next (Enter)" Click="FindNext_Click" Padding="7,4" />
-          <Button Style="{StaticResource HeaderButton}" Content="×" ToolTip="Close (Esc)" Click="FindClose_Click" Padding="7,4" />
+          <Button Style="{StaticResource HeaderButton}" Content="↑" AutomationProperties.Name="Previous match" ToolTip="Previous (Shift+Enter)" Click="FindPrevious_Click" Padding="7,4" />
+          <Button Style="{StaticResource HeaderButton}" Content="↓" AutomationProperties.Name="Next match" ToolTip="Next (Enter)" Click="FindNext_Click" Padding="7,4" />
+          <Button Style="{StaticResource HeaderButton}" Content="×" AutomationProperties.Name="Close find" ToolTip="Close (Esc)" Click="FindClose_Click" Padding="7,4" />
         </StackPanel>
       </Border>
 
@@ -247,17 +263,28 @@
             <TextBlock DockPanel.Dock="Top" Text="Document outline" FontWeight="SemiBold" Margin="8,5,8,9" />
             <TextBlock x:Name="OutlineEmptyText" Text="No headings in this document" Visibility="Collapsed"
                        Foreground="{DynamicResource MutedTextBrush}" Margin="8,5,8,10" />
-            <ListBox x:Name="OutlineList" Background="Transparent" BorderThickness="0"
+            <ListBox x:Name="OutlineList" AutomationProperties.Name="Document outline" KeyDown="OutlineList_KeyDown" Background="Transparent" BorderThickness="0"
                      Foreground="{DynamicResource TextBrush}" PreviewMouseLeftButtonUp="OutlineList_Click"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto">
+              <ListBox.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource SlimVerticalScrollBar}" /></ListBox.Resources>
               <ListBox.ItemTemplate>
                 <DataTemplate><TextBlock Text="{Binding Display}" TextTrimming="CharacterEllipsis" Padding="8,6" /></DataTemplate>
               </ListBox.ItemTemplate>
               <ListBox.ItemContainerStyle>
                 <Style TargetType="ListBoxItem">
                   <Setter Property="HorizontalContentAlignment" Value="Stretch" /><Setter Property="BorderThickness" Value="0" />
-                  <Setter Property="Background" Value="Transparent" />
-                  <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{DynamicResource HoverBrush}" /></Trigger></Style.Triggers>
+                  <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}" />
+                  <Setter Property="Template">
+                    <Setter.Value>
+                      <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="Row" Background="Transparent" CornerRadius="5"><ContentPresenter /></Border>
+                        <ControlTemplate.Triggers>
+                          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource HoverBrush}" /></Trigger>
+                          <Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource HoverBrush}" /></Trigger>
+                        </ControlTemplate.Triggers>
+                      </ControlTemplate>
+                    </Setter.Value>
+                  </Setter>
                 </Style>
               </ListBox.ItemContainerStyle>
             </ListBox>

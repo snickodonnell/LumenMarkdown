@@ -93,7 +93,7 @@ internal sealed class InlineRenderer(DocumentTab owner, IReadOnlyDictionary<stri
     private Hyperlink CreateLink(string target)
     {
         var link = new Hyperlink { ToolTip = target };
-        link.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+        link.SetResourceReference(TextElement.ForegroundProperty, "LinkBrush");
         link.Click += (_, _) => owner.RequestLink(target);
         return link;
     }

@@ -159,6 +159,16 @@ public abstract class MarkdownDocumentSource : IDisposable
         var start = read == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF ? 3 : 0;
         stream.Position = start;
         var index = await IndexAsync(stream, start, size, progress, cancellationToken).ConfigureAwait(false);
+        if (index.HasInvalidUtf8 && size <= LegacyText.MaxBytes)
+        {
+            var bytes = await LegacyText.ReadAllBytesAsync(stream, cancellationToken).ConfigureAwait(false);
+            if (LegacyText.IsWindows1252(bytes))
+            {
+                bytes = Encoding.Convert(LegacyText.Windows1252, Encoding.UTF8, bytes);
+                var legacyIndex = await IndexAsync(new MemoryStream(bytes), 0, bytes.Length, progress, cancellationToken).ConfigureAwait(false);
+                return new MemoryMarkdownSource(bytes, size, legacyIndex);
+            }
+        }
         return new FileMarkdownSource(path, size, index);
     }
 
@@ -190,6 +200,7 @@ public abstract class MarkdownDocumentSource : IDisposable
                 first = false;
 
                 var consumed = AddCompleteLines(index, buffer.AsSpan(0, filled), position);
+                if (!System.Text.Unicode.Utf8.IsValid(buffer.AsSpan(0, consumed))) index.HasInvalidUtf8 = true;
                 buffer.AsSpan(consumed, filled - consumed).CopyTo(buffer);
                 filled -= consumed;
                 position += consumed;
@@ -200,6 +211,7 @@ public abstract class MarkdownDocumentSource : IDisposable
                 }
             }
             if (filled > 0) index.AddLine(TrimCarriageReturn(buffer.AsSpan(0, filled)), position);
+            if (!System.Text.Unicode.Utf8.IsValid(buffer.AsSpan(0, filled))) index.HasInvalidUtf8 = true;
         }
         finally
         {

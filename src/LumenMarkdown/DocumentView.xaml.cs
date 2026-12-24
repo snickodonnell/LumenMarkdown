@@ -258,9 +258,18 @@ public partial class DocumentView : UserControl
             scroller.ScrollChanged -= ScrollViewer_ScrollChanged;
             scroller.ScrollChanged += ScrollViewer_ScrollChanged;
         }
+        if (Window.GetWindow(this) is MainWindow window) SetZoom(window.Zoom);
         PublishViewportWidth();
+    }
+
+    /// <summary>Scales the document, keeping the reader's place. Text wraps again to fit the window.</summary>
+    public void SetZoom(double zoom)
+    {
+        LinesList.LayoutTransform = new ScaleTransform(zoom, zoom);
         RestorePosition();
     }
+
+    public void FocusDocument() => LinesList.Focus();
 
     private void Track(DocumentTab? tab)
     {

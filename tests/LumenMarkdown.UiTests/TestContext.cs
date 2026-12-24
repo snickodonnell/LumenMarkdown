@@ -131,9 +131,9 @@ internal sealed class TestContext(string directory)
         PostMessage(handle, 0x101, virtualKey, 1);
     }
 
-    public void Screenshot(string name)
+    public void Screenshot(string name, FrameworkElement? content = null)
     {
-        var content = (FrameworkElement)Window.Content;
+        content ??= (FrameworkElement)Window.Content;
         var bitmap = new RenderTargetBitmap((int)content.ActualWidth, (int)content.ActualHeight, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(content);
         var encoder = new PngBitmapEncoder();

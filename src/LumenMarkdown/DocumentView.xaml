@@ -12,7 +12,8 @@
       </TextBlock>
     </Border>
     <Grid>
-    <ListBox x:Name="LinesList" FocusVisualStyle="{x:Null}" ItemsSource="{Binding Lines}" Background="Transparent" BorderThickness="0" Padding="0,22,0,60"
+    <!-- Typing a letter would otherwise make the list read the whole file looking for a match. -->
+    <ListBox x:Name="LinesList" AutomationProperties.Name="Document" IsTextSearchEnabled="False" FocusVisualStyle="{x:Null}" ItemsSource="{Binding Lines}" Background="Transparent" BorderThickness="0" Padding="0,22,0,60"
              ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"
              ScrollViewer.CanContentScroll="True" VirtualizingPanel.IsVirtualizing="True"
              VirtualizingPanel.VirtualizationMode="Recycling" VirtualizingPanel.ScrollUnit="Pixel"
