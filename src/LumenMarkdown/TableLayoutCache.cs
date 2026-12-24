@@ -74,11 +74,17 @@ internal sealed class TableLayoutCache(MarkdownDocumentSource source, Func<int, 
             {
                 if (i >= natural.Count) { natural.Add(0); minimum.Add(0); }
                 if (i >= cells.Length) continue;
-                var text = MarkdownTableLayout.ToPlainText(cells[i]);
+                var text = MarkdownInlines.PlainText(cells[i], source.References);
                 var code = cells[i].Contains('`');
                 double total = 0, word = 0, longestWord = 0;
                 foreach (var ch in text)
                 {
+                    if (ch == '\n')
+                    {
+                        natural[i] = Math.Max(natural[i], total);
+                        total = word = 0;
+                        continue;
+                    }
                     var width = code ? Math.Max(font.Of(ch), Mono.Of(ch)) : font.Of(ch);
                     total += width;
                     word = ch == ' ' ? 0 : word + width;

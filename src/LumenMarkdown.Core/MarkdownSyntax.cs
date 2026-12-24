@@ -138,7 +138,7 @@ internal static class MarkdownSyntax
         var start = line[1] == (byte)'/' ? 2 : 1;
         var end = start;
         while (end < line.Length && end - start < 12 && char.IsAsciiLetterOrDigit((char)line[end])) end++;
-        return end > start && HtmlBlockTags.Contains(System.Text.Encoding.ASCII.GetString(line[start..end]));
+        return end > start && MarkdownHtml.IsBlockTag(System.Text.Encoding.ASCII.GetString(line[start..end]));
     }
 
     /// <summary>"[label]: destination" definitions stay on their own line.</summary>

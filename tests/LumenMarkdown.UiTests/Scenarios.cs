@@ -14,7 +14,8 @@ internal static class Scenarios
     {
         ["jumps"] = Jumps, ["keyboard"] = Keyboard, ["deleted-file"] = DeletedFile, ["locked-file"] = LockedFile,
         ["links"] = Links, ["tabs"] = Tabs, ["session"] = Session, ["early-close"] = EarlyClose,
-        ["large-table"] = LargeTable, ["rendering"] = Rendering
+        ["large-table"] = LargeTable, ["rendering"] = Rendering, ["selection"] = Selection, ["find"] = FindText,
+        ["many-tabs"] = ManyTabs, ["position"] = Position, ["display-scale"] = DisplayScale, ["single-instance"] = SingleInstance
     };
 
     private static async Task Jumps(TestContext test)
@@ -29,8 +30,8 @@ internal static class Scenarios
         test.Call("Tab_LinkRequested", test.Tab, "long.md#section-2500");
         test.Check(await test.Until(() => test.Visible().First is >= 4998 and <= 5000), "link to a heading in an open tab", test.Visible());
 
-        test.Call("ScrollToLine", 200, false);
-        test.Check(await test.Until(() => test.Visible().First is >= 198 and <= 200), "outline jump backwards", test.Visible());
+        test.Call("ScrollToLine", 200);
+        test.Check(await test.Until(() => test.Visible().First is 199 or 200), "outline jump backwards puts the heading at the top", test.Visible());
 
         test.Call("ShowFind");
         test.Find<TextBox>("FindBox").Text = "Paragraph 2222.";
@@ -212,8 +213,199 @@ internal static class Scenarios
         }
     }
 
+    private static async Task Selection(TestContext test)
+    {
+        await test.Open(test.Write("select.md", "# Title\n\nSome **bold words** and a [link](x.md).\n\n```\nfirst\n  second\n```\n\n| A | B |\n| - | - |\n| left | right |\n\nLast paragraph.\n"));
+        test.Check(test.Tab.Selection is null, "nothing is selected at first");
+
+        // Drag from the start of the paragraph to the end of the last one.
+        test.View.BeginSelection(test.PointOf("Some ", 0), 1, false);
+        test.View.ExtendSelection(test.PointOf("Last paragraph.", 15));
+        var text = await test.Tab.GetSelectedTextAsync();
+        test.Check(text == "Some bold words and a link.\r\n\r\nfirst\r\n  second\r\n\r\nA\tB\r\nleft\tright\r\n\r\nLast paragraph.", "dragging selects across blocks", text);
+        await test.Settle();
+        test.Screenshot("selection");
+
+        test.View.BeginSelection(test.PointOf("bold words", 6), 2, false);
+        test.Check(await test.Tab.GetSelectedTextAsync() == "words", "double-click selects a word", await test.Tab.GetSelectedTextAsync());
+        test.View.BeginSelection(test.PointOf("bold words", 6), 3, false);
+        test.Check(await test.Tab.GetSelectedTextAsync() == "Some bold words and a link.", "triple-click selects a paragraph");
+        test.View.BeginSelection(test.PointOf("right", 1), 2, false);
+        test.Check(await test.Tab.GetSelectedTextAsync() == "right", "selecting inside a table cell", await test.Tab.GetSelectedTextAsync());
+        test.View.BeginSelection(test.PointOf("first", 0), 1, false);
+        test.View.BeginSelection(test.PointOf("first", 0), 1, false);
+        test.Check(test.Tab.Selection is null, "a plain click clears the selection");
+
+        var fence = Enumerable.Range(0, test.Tab.Lines!.Count).First(i => ((DocumentLineItem)test.Tab.Lines[i]!).Kind == Core.MarkdownKind.CodeFence);
+        test.Check(await test.Tab.GetCodeAsync(fence) == "first\r\n  second", "copying a code block", await test.Tab.GetCodeAsync(fence));
+        var runs = TestContext.Descendants<TextBlock>(test.Lines).SelectMany(TestContext.Runs).ToList();
+        test.Check(!test.View.IsText(runs.First(run => run.Text == "link")) && !test.View.IsText(runs.First(run => run.Text == "Copy")) &&
+            test.View.IsText(runs.First(run => run.Text == "bold words")), "links keep their clicks, other text starts a selection");
+        test.Tab.SelectAll();
+        test.Check((await test.Tab.GetSelectedTextAsync()).StartsWith("Title\r\n"), "select all");
+        await test.Settle();
+    }
+
+    private static async Task FindText(TestContext test)
+    {
+        var filler = string.Concat(Enumerable.Range(0, 200).Select(i => $"Filler {i}\n\n"));
+        await test.Open(test.Write("find.md", $"needle one needle **nee**dle\n\n{filler}{string.Concat(Enumerable.Repeat("long ", 3000))} needle\n\n```\n{new string('x', 1500)} needle\n```\n"), test.Write("other.md", "x\n"));
+        test.Tabs.SelectedIndex = 0;
+        await test.Settle();
+        var box = test.Find<TextBox>("FindBox");
+        var count = test.Find<TextBlock>("FindCountText");
+        test.Call("ShowFind");
+        box.Text = "needle";
+        test.Check(await test.Until(() => count.Text == "1 of 5"), "counts every match, including across formatting", count.Text);
+        test.Screenshot("find");
+        test.Check(Highlighted("CurrentMatchBrush") == "needle" && Highlighted("MatchBrush") == "needleneedle", "highlights matches and marks the current one", $"{Highlighted("CurrentMatchBrush")} / {Highlighted("MatchBrush")}");
+
+        foreach (var expected in new[] { "2 of 5", "3 of 5", "4 of 5", "5 of 5" })
+        {
+            test.Call("MoveFind", false);
+            await test.Settle(400);
+            test.Check(count.Text == expected && MatchIsOnScreen(), $"match {expected} is on screen", $"{count.Text}, {MatchAt()}, offset {test.Scroller.HorizontalOffset:0} of {test.Scroller.ScrollableWidth:0}, viewport {test.Scroller.ViewportWidth:0}x{test.Scroller.ViewportHeight:0}");
+        }
+
+        test.Call("CloseFind");
+        await test.Settle();
+        test.Check(Highlighted("MatchBrush") + Highlighted("CurrentMatchBrush") == "", "closing find clears the highlights");
+        test.Call("ShowFind");
+        test.Check(await test.Until(() => count.Text == "1 of 5"), "reopening find searches again", count.Text);
+
+        var panel = test.Find<Border>("FindPanel");
+        var strip = TestContext.Descendants<TabItem>(test.Tabs).First();
+        test.Check(panel.TranslatePoint(new Point(), test.Window).Y >= strip.TranslatePoint(new Point(0, strip.ActualHeight), test.Window).Y, "find panel stays below the tabs");
+        test.Call("CloseAllTabs_Click", null, null);
+        await test.Settle();
+        test.Check(panel.Visibility == Visibility.Collapsed, "find closes with the last tab");
+
+        string Highlighted(string brush) => string.Concat(Runs(brush).Select(run => run.Text));
+        IEnumerable<System.Windows.Documents.Run> Runs(string brush) => TestContext.Descendants<MarkdownBlockView>(test.Lines).Where(block => block.IsVisible)
+            .SelectMany(block => TestContext.Descendants<TextBlock>(block)).SelectMany(TestContext.Runs)
+            .Where(run => ReferenceEquals(run.Background, test.Window.FindResource(brush)));
+        bool MatchIsOnScreen() => MatchAt() is { } bounds && bounds.Top >= 0 && bounds.Bottom <= test.Scroller.ViewportHeight &&
+            bounds.Left >= 0 && bounds.Right <= test.Scroller.ViewportWidth;
+        Rect? MatchAt() => TestContext.Descendants<MarkdownBlockView>(test.Lines)
+            .Where(block => block.IsVisible && block.CurrentMatchBounds() is not null)
+            .Select(block => (Rect?)block.TransformToAncestor(test.Page).TransformBounds(block.CurrentMatchBounds()!.Value)).FirstOrDefault();
+    }
+
+    private static async Task ManyTabs(TestContext test)
+    {
+        await test.Open(Enumerable.Range(0, 25).Select(i => test.Write($"document-number-{i}.md", $"# {i}\n")).ToArray());
+        var strip = TestContext.Descendants<ScrollViewer>(test.Tabs).First();
+        test.Check(strip.ComputedHorizontalScrollBarVisibility != Visibility.Visible, "tab strip has no scroll bar");
+        foreach (var index in new[] { 24, 0, 12 })
+        {
+            test.Tabs.SelectedIndex = index;
+            await test.Settle();
+            var item = (FrameworkElement)test.Tabs.ItemContainerGenerator.ContainerFromIndex(index);
+            var left = item.TranslatePoint(new Point(), strip).X;
+            test.Check(left >= -1 && left + item.ActualWidth <= strip.ViewportWidth + 1, $"tab {index} is scrolled into view", $"{left:0} of {strip.ViewportWidth:0}");
+        }
+        test.Screenshot("many-tabs");
+        var offset = strip.HorizontalOffset;
+        strip.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, -120) { RoutedEvent = UIElement.PreviewMouseWheelEvent });
+        await test.Settle();
+        test.Check(strip.HorizontalOffset > offset, "the wheel moves the tab strip", strip.HorizontalOffset);
+    }
+
+    private static async Task Position(TestContext test)
+    {
+        var path = test.WriteLong("long.md", 6000);
+        await test.Open(path);
+        test.Call("ScrollToLine", 7321);
+        await test.Settle(400);
+        test.Scroller.ScrollToVerticalOffset(test.Scroller.VerticalOffset + 31);
+        await test.Settle();
+        var before = Top();
+        test.Window.Width = 900;
+        test.Window.Height = 640;
+        await test.Settle();
+        before = Top();
+        await test.Close();
+
+        await test.Open();
+        await test.Settle(400);
+        test.Check(Top() is var after && after.Index == before.Index && Math.Abs(after.Y - before.Y) < 2, "restart returns to the same place", $"{before} then {Top()}");
+        test.Check(Math.Abs(test.Window.ActualWidth - 900) < 2 && Math.Abs(test.Window.ActualHeight - 640) < 2, "restart restores the window size", $"{test.Window.ActualWidth}x{test.Window.ActualHeight}");
+
+        // Lines added above the reader's place don't matter after a tab switch either.
+        await test.Window.OpenFileAsync(test.Write("other.md", "x\n"));
+        await test.Settle();
+        test.Tabs.SelectedIndex = 0;
+        await test.Settle(400);
+        test.Check(Top() is var back && back.Index == before.Index && Math.Abs(back.Y - before.Y) < 2, "switching tabs returns to the same place", $"{before} then {Top()}");
+
+        test.Window.WindowState = WindowState.Maximized;
+        await test.Settle();
+        await test.Close();
+        await test.Open();
+        test.Check(test.Window.WindowState == WindowState.Maximized, "restart restores a maximized window", test.Window.WindowState);
+        test.Window.WindowState = WindowState.Normal;
+        await test.Settle();
+        test.Check(Math.Abs(test.Window.ActualWidth - 900) < 2, "and its normal size", test.Window.ActualWidth);
+
+        (int Index, double Y) Top()
+        {
+            var block = TestContext.Descendants<MarkdownBlockView>(test.Lines).Where(block => block.IsVisible)
+                .Select(block => (((DocumentLineItem)block.DataContext).Index, block.TranslatePoint(new Point(), test.Page).Y, block.ActualHeight))
+                .Where(block => block.Y + block.ActualHeight > 0).MinBy(block => block.Index);
+            return (block.Index, Math.Round(block.Y, 1));
+        }
+    }
+
+    private static async Task DisplayScale(TestContext test)
+    {
+        await test.Open(test.Write("a.md", "x\n"));
+        var mode = GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(new System.Windows.Interop.WindowInteropHelper(test.Window).Handle));
+        test.Check(mode == 2, "window is per-monitor DPI aware", mode);
+    }
+
+    private static async Task SingleInstance(TestContext test)
+    {
+        var scope = $".test{Environment.ProcessId}";
+        using var primary = new SingleInstanceCoordinator(scope);
+        var received = new List<string>();
+        var blocker = new System.IO.Pipes.NamedPipeServerStream(primary.PipeName, System.IO.Pipes.PipeDirection.In, 1);
+        primary.StartListening(paths => { lock (received) received.AddRange(paths); });
+        var before = Process.GetCurrentProcess().TotalProcessorTime;
+        await Task.Delay(2500);
+        var used = (Process.GetCurrentProcess().TotalProcessorTime - before).TotalMilliseconds;
+        test.Log($"CPU while the pipe name is taken: {used:0} ms in 2.5 s");
+        test.Check(used < 500, "a taken pipe name doesn't use the processor", $"{used:0} ms");
+        blocker.Dispose();
+
+        // The mutex belongs to a thread, so the second instance needs one of its own.
+        var sent = await Task.Run(async () =>
+        {
+            using var second = new SingleInstanceCoordinator(scope);
+            return !second.IsPrimary && await second.SendToPrimaryAsync([@"C:\a b\é.md"]);
+        });
+        await Task.Delay(300);
+        lock (received) test.Check(sent && received is [@"C:\a b\é.md"], "files reach the first window once the name is free", $"{sent}, {string.Join(",", received)}");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern nint GetWindowDpiAwarenessContext(nint window);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetAwarenessFromDpiAwarenessContext(nint context);
+
     private static async Task Rendering(TestContext test)
     {
+        // A tiny picture, so image loading can be checked without keeping a binary fixture.
+        var pixels = new System.Windows.Media.Imaging.WriteableBitmap(160, 40, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null);
+        pixels.WritePixels(new Int32Rect(0, 0, 160, 40), Enumerable.Repeat(0x2968C0, 160 * 40).ToArray(), 160 * 4, 0);
+        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(pixels));
+        using (var file = File.Create(Path.Combine(test.Folder, "picture.png"))) encoder.Save(file);
+        test.Write("broken.png", "not a picture");
+        await test.Open(test.Write("inline.md", InlineSample));
+        await test.Settle(400);
+        test.Screenshot("inline");
+        var shown = test.VisibleText();
+        test.Check(!shown.Contains("**") && !shown.Contains("<br>") && !shown.Contains("&copy;") && !shown.Contains("hidden comment") && !shown.Contains("[docs]:"), "no raw syntax in inline formatting", shown);
+        test.Check(TestContext.Descendants<Image>(test.Lines).Count() == 1, "local picture is shown", TestContext.Descendants<Image>(test.Lines).Count());
+
         await test.Open(test.Write("syntax.md", SyntaxSample));
         test.Window.Height = 1500;
         await test.Settle(400);
@@ -226,6 +418,27 @@ internal static class Scenarios
         test.Check(!text.Contains("**"), "no stray emphasis markers");
         test.Check(!text.Contains("--|"), "tables are recognized");
     }
+
+    private const string InlineSample = """
+        # Inline **sample** with `code`
+
+        A **[bold link](a.md)**, ***bold italic***, **bold with *italic* inside**, and ~~struck **bold**~~.
+        Bare https://example.com/a_b_c, a [reference link][docs], [parentheses](https://example.com/Foo_(bar)), &copy; 2026.
+
+        First line<br>second line with <kbd>Ctrl</kbd> and List<T>.
+
+        <!-- hidden comment -->
+
+        ![Local picture](picture.png)
+
+        ![Broken picture](broken.png) and [![badge](https://example.com/badge.svg)](https://example.com)
+
+        | Column | Notes |
+        | --- | --- |
+        | **[bold link](a.md)** | one<br>two |
+
+        [docs]: https://example.com/docs "Docs"
+        """;
 
     private const string SyntaxSample = """
         ---

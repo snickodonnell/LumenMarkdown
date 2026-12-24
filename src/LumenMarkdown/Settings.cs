@@ -23,7 +23,7 @@ internal static class Settings
             if (!File.Exists(SessionPath)) return null;
             var state = JsonSerializer.Deserialize<SessionState>(File.ReadAllText(SessionPath));
             // JSON deserialization drops the case-insensitive comparer that Windows paths need.
-            if (state is not null) state.ScrollOffsets = new Dictionary<string, double>(state.ScrollOffsets ?? new Dictionary<string, double>(), StringComparer.OrdinalIgnoreCase);
+            if (state is not null) state.Positions = new Dictionary<string, ReadingPosition>(state.Positions ?? [], StringComparer.OrdinalIgnoreCase);
             return state;
         }
         catch { return null; }
@@ -52,11 +52,9 @@ internal static class Settings
 internal sealed class SessionState
 {
     public string[] Paths { get; set; } = [];
-    public int ActiveIndex { get; set; }
-    public Dictionary<string, double> ScrollOffsets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    public double Left { get; set; }
-    public double Top { get; set; }
-    public double Width { get; set; }
-    public double Height { get; set; }
+    public string? ActivePath { get; set; }
+    public Dictionary<string, ReadingPosition> Positions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Left, top, right and bottom of the unmaximized window in physical pixels, which mean the same at any display scale.</summary>
+    public int[]? Bounds { get; set; }
     public bool Maximized { get; set; }
 }

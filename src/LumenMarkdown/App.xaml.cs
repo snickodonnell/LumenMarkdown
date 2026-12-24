@@ -17,7 +17,9 @@ public partial class App : Application
         _singleInstance = new SingleInstanceCoordinator();
         if (!_singleInstance.IsPrimary)
         {
-            _singleInstance.SendToPrimaryAsync(paths).GetAwaiter().GetResult();
+            if (!_singleInstance.SendToPrimaryAsync(paths).GetAwaiter().GetResult())
+                MessageBox.Show("Lumen Markdown is already running but isn't responding. Close it and try again.",
+                    "Lumen Markdown", MessageBoxButton.OK, MessageBoxImage.Warning);
             Shutdown();
             return;
         }

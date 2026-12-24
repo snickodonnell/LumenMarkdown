@@ -128,7 +128,10 @@
                 <Separator />
                 <MenuItem x:Name="RevealMenu" Header="Reveal in Explorer" InputGestureText="Ctrl+Shift+E" Click="Reveal_Click" />
                 <MenuItem x:Name="CopyPathMenu" Header="Copy File Path" Click="CopyPath_Click" />
-                <MenuItem x:Name="CopyRawMenu" Header="Copy Raw Markdown" InputGestureText="Ctrl+A" Click="CopyRaw_Click" />
+                <Separator />
+                <MenuItem x:Name="CopyMenu" Header="Copy" InputGestureText="Ctrl+C" Click="Copy_Click" />
+                <MenuItem x:Name="SelectAllMenu" Header="Select All" InputGestureText="Ctrl+A" Click="SelectAll_Click" />
+                <MenuItem x:Name="CopyRawMenu" Header="Copy Raw Markdown" InputGestureText="Ctrl+Shift+C" Click="CopyRaw_Click" />
                 <Separator />
                 <MenuItem x:Name="CloseTabMenu" Header="Close Tab" InputGestureText="Ctrl+W" Click="CloseActiveTab_Click" />
                 <MenuItem x:Name="CloseAllMenu" Header="Close All Tabs" InputGestureText="Ctrl+Shift+W" Click="CloseAllTabs_Click" />
@@ -159,7 +162,7 @@
               <Grid>
                 <Grid.RowDefinitions><RowDefinition Height="39" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                 <Border Grid.Row="0" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource SubtleBrush}" BorderThickness="0,1,0,1">
-                  <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" CanContentScroll="True">
+                  <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled" PreviewMouseWheel="TabStrip_MouseWheel">
                     <TabPanel IsItemsHost="True" Margin="12,4,12,0" />
                   </ScrollViewer>
                 </Border>
@@ -216,11 +219,11 @@
         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
         <TextBlock x:Name="StatusText" Text="Ready" Foreground="{DynamicResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center"
                    TextTrimming="CharacterEllipsis" Margin="0,0,16,0" />
-        <TextBlock Grid.Column="1" Text="Ctrl+O  Open    Ctrl+A  Copy raw    Ctrl+W  Close    Ctrl+T  Theme" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" />
+        <TextBlock Grid.Column="1" Text="Ctrl+O  Open    Ctrl+F  Find    Ctrl+W  Close    Ctrl+T  Theme" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" />
       </Grid>
 
       <Border x:Name="FindPanel" Grid.RowSpan="3" Panel.ZIndex="90" Visibility="Collapsed"
-              HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,58,18,0"
+              HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,98,18,0"
               Padding="8" CornerRadius="9" Background="{DynamicResource SurfaceBrush}"
               BorderBrush="{DynamicResource SubtleBrush}" BorderThickness="1">
         <StackPanel Orientation="Horizontal">
@@ -228,7 +231,7 @@
                    Background="{DynamicResource PageBrush}" Foreground="{DynamicResource TextBrush}"
                    BorderBrush="{DynamicResource SubtleBrush}" BorderThickness="1"
                    TextChanged="FindBox_TextChanged" KeyDown="FindBox_KeyDown" />
-          <TextBlock x:Name="FindCountText" Text="0 results" MinWidth="62" Margin="9,0,4,0"
+          <TextBlock x:Name="FindCountText" MinWidth="62" Margin="9,0,4,0"
                      Foreground="{DynamicResource MutedTextBrush}" FontSize="12" VerticalAlignment="Center" TextAlignment="Center" />
           <Button Style="{StaticResource HeaderButton}" Content="↑" ToolTip="Previous (Shift+Enter)" Click="FindPrevious_Click" Padding="7,4" />
           <Button Style="{StaticResource HeaderButton}" Content="↓" ToolTip="Next (Enter)" Click="FindNext_Click" Padding="7,4" />
@@ -267,7 +270,7 @@
               Padding="14,9" CornerRadius="9" Background="{DynamicResource SurfaceBrush}"
               BorderBrush="{DynamicResource SubtleBrush}" BorderThickness="1" IsHitTestVisible="False">
         <StackPanel Orientation="Horizontal">
-          <TextBlock Text="✓" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" Margin="0,0,8,0" />
+          <TextBlock x:Name="CopyToastIcon" Text="✓" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" Margin="0,0,8,0" />
           <TextBlock x:Name="CopyToastText" Foreground="{DynamicResource TextBrush}" FontSize="13" FontWeight="SemiBold" />
         </StackPanel>
       </Border>

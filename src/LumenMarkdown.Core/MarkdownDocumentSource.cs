@@ -21,6 +21,7 @@ public abstract class MarkdownDocumentSource : IDisposable
         SizeBytes = size;
         _blocks = index.Complete();
         LineCount = index.LineCount;
+        References = index.References;
     }
 
     /// <summary>Number of display blocks.</summary>
@@ -30,6 +31,28 @@ public abstract class MarkdownDocumentSource : IDisposable
     public long SizeBytes { get; }
     public int CachedLineCount { get { lock (_cacheGate) return _cache.Count; } }
     public long CachedTextCharacters { get { lock (_cacheGate) return _cachedCharacters; } }
+
+    /// <summary>Destinations of "[label]: url" definitions, by normalized label.</summary>
+    public IReadOnlyDictionary<string, string> References { get; }
+
+    /// <summary>Source line a block starts on, counted from zero.</summary>
+    public int LineAt(int index) => _blocks[index].Line;
+
+    /// <summary>The block containing a source line.</summary>
+    public int BlockAtLine(int line)
+    {
+        int low = 0, high = _blocks.Length - 1;
+        while (low < high)
+        {
+            var middle = (low + high + 1) / 2;
+            if (_blocks[middle].Line <= line) low = middle;
+            else high = middle - 1;
+        }
+        return low;
+    }
+
+    /// <summary>The text a reader sees for a block. Throws like <see cref="GetLine"/> when the file is unavailable.</summary>
+    public string DisplayText(int index) => MarkdownDisplay.Text(GetLine(index), References);
 
     /// <summary>The kind of a block, without reading its text.</summary>
     public MarkdownKind KindAt(int index) => _blocks[index].Kind;

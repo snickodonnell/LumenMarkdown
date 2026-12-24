@@ -19,16 +19,19 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     private int _loadVersion;
     private int _readFailed;
     private string _searchQuery = string.Empty;
-    private int[] _searchMatches = [];
+    private const int MaxMatches = 100_000;
+    private TextPosition[] _searchMatches = [];
     private int _currentSearchMatch = -1;
     private HeadingItem[]? _headings;
     private TableLayoutCache? _tableLayouts;
     private double _viewportWidth;
+    private (TextPosition Start, TextPosition End)? _selection;
 
     public DocumentTab(string path)
     {
         Path = System.IO.Path.GetFullPath(path);
         Title = System.IO.Path.GetFileName(path);
+        Images = new DocumentImages(Path);
         _changeTimer = new Timer(_ => ExternalChanged?.Invoke(this, EventArgs.Empty));
         _watcher = new FileSystemWatcher(System.IO.Path.GetDirectoryName(Path)!, "*")
         {
@@ -50,9 +53,48 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     public bool HasProblem => _problem is not null;
     public bool IsLoading { get => _isLoading; private set { _isLoading = value; OnPropertyChanged(); } }
     public string SearchQuery { get => _searchQuery; private set { _searchQuery = value; OnPropertyChanged(); } }
-    public IReadOnlyList<int> SearchMatches => _searchMatches;
+    public DocumentImages Images { get; }
+    public int SearchMatchCount => _searchMatches.Length;
+    /// <summary>True when the search stopped early because nearly everything matched.</summary>
+    public bool HasMoreMatches => _searchMatches.Length >= MaxMatches;
     public int CurrentSearchMatch => _currentSearchMatch;
-    public double ScrollOffset { get; set; }
+    public TextPosition? CurrentMatch => _currentSearchMatch >= 0 && _currentSearchMatch < _searchMatches.Length ? _searchMatches[_currentSearchMatch] : null;
+    public ReadingPosition Position { get; set; } = ReadingPosition.Start;
+
+    /// <summary>Selected text with its ends in document order, or null.</summary>
+    public (TextPosition Start, TextPosition End)? Selection { get => _selection; private set { _selection = value; OnPropertyChanged(); } }
+
+    public void Select(TextPosition anchor, TextPosition caret)
+    {
+        var range = anchor.CompareTo(caret) <= 0 ? (anchor, caret) : (caret, anchor);
+        (TextPosition, TextPosition)? selection = anchor == caret ? null : range;
+        if (selection != Selection) Selection = selection;
+    }
+
+    public void SelectAll()
+    {
+        if (_source is not null) Select(default, new TextPosition(_source.Count, 0));
+    }
+
+    /// <summary>The selected text. Throws <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/> when the file is unavailable.</summary>
+    public Task<string> GetSelectedTextAsync() => _source is { } source && Selection is { } selection
+        ? Task.Run(() => MarkdownSelection.Copy(source, selection.Start, selection.End))
+        : Task.FromResult(string.Empty);
+
+    /// <summary>The contents of a fenced block, given its opening line.</summary>
+    public Task<string> GetCodeAsync(int fence)
+    {
+        if (_source is not { } source) return Task.FromResult(string.Empty);
+        return Task.Run(() =>
+        {
+            var lines = new List<string>();
+            for (var i = fence + 1; i < source.Count && source.KindAt(i) == MarkdownKind.Code; i++) lines.Add(source.GetLine(i).Text);
+            return string.Join("\r\n", lines);
+        });
+    }
+
+    public int BlockAtLine(int line) => _source?.BlockAtLine(line) ?? 0;
+    public int LineAt(int block) => _source is { } source && block < source.Count ? source.LineAt(block) : 0;
 
     /// <summary>Width of the visible document area, used to wrap text and size tables consistently across rows.</summary>
     public double ViewportWidth
@@ -71,6 +113,7 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler? ExternalChanged;
     public event Action<DocumentTab, string>? LinkRequested;
+    public event Action<DocumentTab, int>? CodeCopyRequested;
 
     /// <summary>Starts a load and returns its version. Only the newest load may attach, so overlapping reloads can't go backwards.</summary>
     public int BeginLoad(string status)
@@ -94,6 +137,7 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
         _readFailed = 0;
         _tableLayouts = new TableLayoutCache(source, index => ReadLine(source, index));
         _headings = null;
+        Selection = null;
         Lines = new MarkdownLineList(this, source);
         _searchMatches = [];
         _currentSearchMatch = -1;
@@ -130,7 +174,7 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     {
         SearchQuery = query;
         var source = _source;
-        int[] matches = [];
+        TextPosition[] matches = [];
         var completed = true;
         if (source is not null && !string.IsNullOrWhiteSpace(query))
         {
@@ -138,11 +182,14 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
             {
                 matches = await Task.Run(() =>
                 {
-                    var found = new List<int>();
-                    for (var i = 0; i < source.Count; i++)
+                    var found = new List<TextPosition>();
+                    for (var i = 0; i < source.Count && found.Count < MaxMatches; i++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        if (source.GetLine(i).Text.Contains(query, StringComparison.OrdinalIgnoreCase)) found.Add(i);
+                        var text = source.DisplayText(i);
+                        for (var at = text.IndexOf(query, StringComparison.OrdinalIgnoreCase); at >= 0 && found.Count < MaxMatches;
+                             at = text.IndexOf(query, at + query.Length, StringComparison.OrdinalIgnoreCase))
+                            found.Add(new TextPosition(i, at));
                     }
                     return found.ToArray();
                 }, cancellationToken);
@@ -152,23 +199,18 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
         }
         _searchMatches = matches;
         _currentSearchMatch = matches.Length > 0 ? 0 : -1;
-        OnPropertyChanged(nameof(SearchMatches));
-        OnPropertyChanged(nameof(CurrentSearchMatch));
+        OnPropertyChanged(nameof(CurrentMatch));
         return completed;
     }
 
-    public int MoveSearch(bool previous)
+    public void MoveSearch(bool previous)
     {
-        if (_searchMatches.Length == 0) return -1;
+        if (_searchMatches.Length == 0) return;
         _currentSearchMatch = previous
             ? (_currentSearchMatch - 1 + _searchMatches.Length) % _searchMatches.Length
             : (_currentSearchMatch + 1) % _searchMatches.Length;
-        OnPropertyChanged(nameof(CurrentSearchMatch));
-        return _searchMatches[_currentSearchMatch];
+        OnPropertyChanged(nameof(CurrentMatch));
     }
-
-    public int CurrentSearchLine => _currentSearchMatch >= 0 && _currentSearchMatch < _searchMatches.Length
-        ? _searchMatches[_currentSearchMatch] : -1;
 
     /// <summary>Lists the headings. Throws <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/> when the file is unavailable.</summary>
     public async Task<IReadOnlyList<HeadingItem>> GetHeadingsAsync(CancellationToken cancellationToken = default)
@@ -178,22 +220,22 @@ internal sealed class DocumentTab : INotifyPropertyChanged, IDisposable
         var source = _source;
         var headings = await Task.Run(() =>
         {
-            var found = new List<HeadingItem>();
+            var found = new List<(int Index, int Level, string Title)>();
             for (var i = 0; i < source.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (source.KindAt(i) is not (>= MarkdownKind.Heading1 and <= MarkdownKind.Heading6)) continue;
-                var line = source.GetLine(i);
-                var level = (int)line.Kind - (int)MarkdownKind.Heading1 + 1;
-                found.Add(new HeadingItem(i, level, MarkdownNavigation.HeadingText(line)));
+                found.Add((i, (int)source.KindAt(i) - (int)MarkdownKind.Heading1 + 1, source.DisplayText(i).Replace('\n', ' ')));
             }
-            return found.ToArray();
+            var slugs = MarkdownNavigation.UniqueSlugs(found.Select(heading => heading.Title));
+            return found.Select((heading, i) => new HeadingItem(heading.Index, heading.Level, heading.Title, slugs[i])).ToArray();
         }, cancellationToken);
         if (ReferenceEquals(source, _source)) _headings = headings;
         return headings;
     }
 
     public void RequestLink(string target) => LinkRequested?.Invoke(this, target);
+    public void RequestCodeCopy(int fence) => CodeCopyRequested?.Invoke(this, fence);
 
     /// <summary>Asks for a fresh load, for example from the Retry button.</summary>
     public void RequestReload() => ScheduleChange(0);
@@ -261,8 +303,13 @@ internal sealed class DocumentLineItem(DocumentTab owner, MarkdownDocumentSource
     public override int GetHashCode() => Index;
 }
 
-internal sealed record HeadingItem(int LineIndex, int Level, string Title)
+/// <summary>What was at the top of the window: a source line, and how far down its block's top edge was (negative when scrolled past).</summary>
+public sealed record ReadingPosition(int Line, double Top)
+{
+    public static readonly ReadingPosition Start = new(0, 0);
+}
+
+internal sealed record HeadingItem(int LineIndex, int Level, string Title, string Slug)
 {
     public string Display => $"{new string(' ', Math.Max(0, Level - 1) * 3)}{Title}";
-    public string Slug => MarkdownNavigation.HeadingSlug(Title);
 }

@@ -11,6 +11,9 @@
     <SolidColorBrush x:Key="SubtleBrush" Color="#DEDEDA" />
     <SolidColorBrush x:Key="CodeBrush" Color="#EEEEEA" />
     <SolidColorBrush x:Key="AccentBrush" Color="#10A37F" />
+    <SolidColorBrush x:Key="MatchBrush" Color="#FFE9A3" />
+    <SolidColorBrush x:Key="CurrentMatchBrush" Color="#FFB13B" />
+    <SolidColorBrush x:Key="SelectionBrush" Color="#4D2968C0" />
     <Style x:Key="SlimVerticalScrollBar" TargetType="ScrollBar">
       <Setter Property="Width" Value="8" />
       <Setter Property="MinWidth" Value="8" />

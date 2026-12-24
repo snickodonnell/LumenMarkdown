@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using LumenMarkdown.Core;
 
@@ -16,14 +17,18 @@ public sealed class MarkdownBlockView : Border
     private const double ContentGutter = 34;
     /// <summary>Space reserved for a bullet or number, so wrapped and follow-on text lines up with the item's text.</summary>
     private const double ListMarkerWidth = 24;
-    private static readonly FontFamily MonoFont = new("Cascadia Mono, Consolas");
 
+    private readonly SelectionVisual _selectionVisual = new();
+    private readonly List<TextPart> _parts = [];
     private DocumentLineItem? _item;
     private DocumentTab? _owner;
+    private Run? _currentMatch;
+    private bool _hasImages;
 
     public MarkdownBlockView()
     {
         HorizontalAlignment = HorizontalAlignment.Left;
+        AddVisualChild(_selectionVisual);
         DataContextChanged += (_, args) =>
         {
             _item = args.NewValue as DocumentLineItem;
@@ -33,6 +38,11 @@ public sealed class MarkdownBlockView : Border
         Unloaded += (_, _) => Subscribe(null);
         Loaded += (_, _) => Subscribe(_item?.Owner);
     }
+
+    internal DocumentLineItem? Item => _item;
+
+    protected override int VisualChildrenCount => base.VisualChildrenCount + 1;
+    protected override Visual GetVisualChild(int index) => index < base.VisualChildrenCount ? base.GetVisualChild(index) : _selectionVisual;
 
     private void Subscribe(DocumentTab? owner)
     {
@@ -45,11 +55,21 @@ public sealed class MarkdownBlockView : Border
     private void Owner_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (_item is null) return;
-        if (e.PropertyName == nameof(DocumentTab.SearchQuery)) Render(_item);
-        else if (e.PropertyName == nameof(DocumentTab.ViewportWidth))
+        switch (e.PropertyName)
         {
-            if (_item.Kind is MarkdownKind.Table or MarkdownKind.TableHeader) Render(_item);
-            else ApplyColumnWidth(_item);
+            case nameof(DocumentTab.SearchQuery):
+                Render(_item);
+                break;
+            case nameof(DocumentTab.CurrentMatch):
+                if (_currentMatch is not null || _item.Owner.CurrentMatch?.Block == _item.Index) Render(_item);
+                break;
+            case nameof(DocumentTab.Selection):
+                DrawSelection();
+                break;
+            case nameof(DocumentTab.ViewportWidth):
+                if (_hasImages || _item.Kind is MarkdownKind.Table or MarkdownKind.TableHeader) Render(_item);
+                else ApplyColumnWidth(_item);
+                break;
         }
     }
 
@@ -80,6 +100,9 @@ public sealed class MarkdownBlockView : Border
     private void Render(DocumentLineItem item)
     {
         var line = item.ReadLine();
+        _parts.Clear();
+        _currentMatch = null;
+        _hasImages = false;
         Width = double.NaN;
         MaxWidth = double.PositiveInfinity;
         HorizontalAlignment = HorizontalAlignment.Left;
@@ -89,42 +112,46 @@ public sealed class MarkdownBlockView : Border
         Padding = new Thickness(ContentGutter - BlockMargin, 2, ContentGutter - BlockMargin, 2);
         Margin = new Thickness(BlockMargin, 0, BlockMargin, 0);
         ApplyColumnWidth(item);
-        var highlighted = IsSearchHit(item);
-        if (highlighted)
-        {
-            BorderThickness = new Thickness(2, 0, 0, 0);
-            SetResourceReference(BorderBrushProperty, "AccentBrush");
-            SetResourceReference(BackgroundProperty, "HoverBrush");
-        }
+
+        var current = item.Owner.CurrentMatch is { } match && match.Block == item.Index ? match.Offset : -1;
+        var matches = string.IsNullOrWhiteSpace(item.Owner.SearchQuery)
+            ? BlockMatches.None
+            : BlockMatches.Find(MarkdownDisplay.Text(line, item.Source.References), item.Owner.SearchQuery, current);
+        var renderer = new InlineRenderer(item.Owner, item.Source.References, matches);
 
         switch (line.Kind)
         {
             case MarkdownKind.Blank:
                 Child = new Border { Height = 10 };
-                return;
+                break;
             case MarkdownKind.Rule:
                 var rule = new Border { Height = 1, Margin = new Thickness(0, 12, 0, 12) };
                 rule.SetResourceReference(BackgroundProperty, "SubtleBrush");
                 Child = rule;
-                return;
-            case MarkdownKind.TableDelimiter:
+                break;
+            case MarkdownKind.TableDelimiter or MarkdownKind.Hidden:
                 Padding = new Thickness(0);
                 Margin = new Thickness(0);
-                BorderThickness = new Thickness(0);
-                Background = Brushes.Transparent;
                 Child = null;
-                return;
+                break;
             case MarkdownKind.Table or MarkdownKind.TableHeader:
-                RenderTable(item, highlighted);
-                return;
+                RenderTable(item, line, renderer);
+                break;
             case MarkdownKind.Code or MarkdownKind.IndentedCode or MarkdownKind.CodeFence or MarkdownKind.CodeFenceEnd:
-                RenderCode(line, highlighted);
-                return;
+                RenderCode(item, line, renderer);
+                break;
+            default:
+                RenderText(item, line, renderer);
+                break;
         }
+        _currentMatch = renderer.CurrentMatch;
+        DrawSelection();
+    }
 
-        var text = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 24, FontSize = 15 };
+    private void RenderText(DocumentLineItem item, MarkdownLine line, InlineRenderer renderer)
+    {
+        var text = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 24, FontSize = 15, Cursor = Cursors.IBeam };
         text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-        var content = Normalize(line);
         string? marker = null;
 
         switch (line.Kind)
@@ -147,23 +174,31 @@ public sealed class MarkdownBlockView : Border
                 marker = line.ListIndent > 1 ? "◦" : "•";
                 break;
             case MarkdownKind.Numbered:
-                var markerEnd = content.AsSpan().IndexOfAny('.', ')') + 1;
-                marker = content[..markerEnd];
-                content = content[markerEnd..].TrimStart();
+                marker = MarkdownDisplay.Number(line);
                 break;
             case MarkdownKind.Task:
-                var completed = IsCompletedTask(line.Text);
+                var completed = MarkdownDisplay.IsCompletedTask(line);
                 marker = completed ? "☑" : "☐";
                 if (completed) { text.TextDecorations = TextDecorations.Strikethrough; text.Opacity = 0.65; }
                 break;
         }
 
-        InlineFormatter.Apply(text, content, item.Owner.RequestLink);
+        var listOffset = line.ListIndent > 0 ? ListTextOffset(line.ListIndent) : 0;
+        var part = new TextPart(text, 0);
+        _parts.Add(part);
+        var columnWidth = double.IsNaN(Width) ? ReadingColumnWidth : Width;
+        _hasImages = renderer.Render(part, MarkdownDisplay.Content(line), Math.Max(80, columnWidth - (ContentGutter - BlockMargin) * 2 - listOffset));
+
         if (marker is not null) ShowListItem(marker, text, line.ListIndent);
+        else if (_parts[0].End == 0 && !_hasImages)
+        {
+            // Nothing but tags, such as a lone "</details>": keep a little spacing rather than an empty line.
+            Child = new Border { Height = line.Kind == MarkdownKind.Quote ? 10 : 4 };
+            Padding = new Thickness(0);
+        }
         else
         {
-            if (line.ListIndent > 0 && line.Kind == MarkdownKind.Paragraph)
-                Padding = new Thickness(ContentGutter - BlockMargin + ListTextOffset(line.ListIndent), 2, 22, 2);
+            if (listOffset > 0 && line.Kind == MarkdownKind.Paragraph) Padding = new Thickness(ContentGutter - BlockMargin + listOffset, 2, 22, 2);
             Child = text;
         }
     }
@@ -187,13 +222,13 @@ public sealed class MarkdownBlockView : Border
     /// <summary>Distance from the reading column's edge to the text of a list item.</summary>
     private static double ListTextOffset(int listIndent) => 16 + Math.Clamp(listIndent - 1, 0, 24) * 6 + ListMarkerWidth;
 
-    private void RenderCode(MarkdownLine line, bool highlighted)
+    private void RenderCode(DocumentLineItem item, MarkdownLine line, InlineRenderer renderer)
     {
         HorizontalAlignment = HorizontalAlignment.Stretch;
-        if (!highlighted) SetResourceReference(BackgroundProperty, "CodeBrush");
+        SetResourceReference(BackgroundProperty, "CodeBrush");
         var left = ContentGutter + (line.ListIndent > 0 ? ListTextOffset(line.ListIndent) : 0);
         Margin = new Thickness(left, 0, ContentGutter, 0);
-        var text = new TextBlock { FontFamily = MonoFont, TextWrapping = TextWrapping.NoWrap };
+        var text = new TextBlock { FontFamily = InlineRenderer.MonoFont, TextWrapping = TextWrapping.NoWrap };
         text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
         switch (line.Kind)
@@ -205,7 +240,11 @@ public sealed class MarkdownBlockView : Border
                 text.FontSize = 11;
                 text.SetResourceReference(TextBlock.ForegroundProperty, "MutedTextBrush");
                 var language = line.Text.Trim().TrimStart('`', '~').Trim();
-                text.Text = language.Length == 0 ? "code" : language == "---" ? "front matter" : language;
+                text.Inlines.Add(new Run((language.Length == 0 ? "code" : language == "---" ? "front matter" : language) + "    "));
+                var copy = new Hyperlink(new Run("Copy")) { ToolTip = "Copy this code block", TextDecorations = null };
+                copy.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+                copy.Click += (_, _) => item.Owner.RequestCodeCopy(item.Index);
+                text.Inlines.Add(copy);
                 break;
             case MarkdownKind.CodeFenceEnd:
                 // The closing fence just finishes the block with a little breathing room.
@@ -218,15 +257,18 @@ public sealed class MarkdownBlockView : Border
                 Padding = new Thickness(16, 0, 16, 0);
                 text.FontSize = 13;
                 text.LineHeight = 20;
-                text.Text = line.Text;
+                text.MinHeight = 20;
+                text.Cursor = Cursors.IBeam;
+                var part = new TextPart(text, 0);
+                _parts.Add(part);
+                renderer.RenderPlain(part, line.Text);
                 break;
         }
         Child = text;
     }
 
-    private void RenderTable(DocumentLineItem item, bool highlighted)
+    private void RenderTable(DocumentLineItem item, MarkdownLine line, InlineRenderer renderer)
     {
-        var line = item.ReadLine();
         var layout = item.Owner.GetTableLayout(item.Index);
         var header = line.Kind == MarkdownKind.TableHeader;
         var cells = MarkdownTableParser.ParseRow(line.Text);
@@ -242,6 +284,7 @@ public sealed class MarkdownBlockView : Border
         foreach (var width in widths)
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width) });
 
+        var start = 0;
         for (var i = 0; i < columnCount; i++)
         {
             var alignment = layout is not null && i < layout.Alignments.Length ? layout.Alignments[i] : MarkdownColumnAlignment.Left;
@@ -250,6 +293,7 @@ public sealed class MarkdownBlockView : Border
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = TableLayoutCache.CellFontSize,
                 LineHeight = 21,
+                Cursor = Cursors.IBeam,
                 FontWeight = header ? FontWeights.SemiBold : FontWeights.Normal,
                 VerticalAlignment = VerticalAlignment.Top,
                 TextAlignment = alignment switch
@@ -260,7 +304,13 @@ public sealed class MarkdownBlockView : Border
                 }
             };
             text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-            if (i < cells.Length) InlineFormatter.Apply(text, cells[i], item.Owner.RequestLink);
+            if (i < cells.Length)
+            {
+                var part = new TextPart(text, start);
+                _parts.Add(part);
+                renderer.Render(part, cells[i], maxImageWidth: 0);
+                start = part.End + 1;
+            }
 
             var cell = new Border
             {
@@ -281,153 +331,64 @@ public sealed class MarkdownBlockView : Border
         BorderThickness = header ? new Thickness(1) : new Thickness(1, 0, 1, 1);
         CornerRadius = new CornerRadius(header ? 5 : 0, header ? 5 : 0, last ? 5 : 0, last ? 5 : 0);
         SetResourceReference(BorderBrushProperty, "SubtleBrush");
-        SetResourceReference(BackgroundProperty, highlighted ? "HoverBrush" : header ? "CodeBrush" : stripe ? "PageBrush" : "SurfaceBrush");
+        SetResourceReference(BackgroundProperty, header ? "CodeBrush" : stripe ? "PageBrush" : "SurfaceBrush");
         Child = grid;
     }
 
-    private static bool IsSearchHit(DocumentLineItem item) =>
-        !string.IsNullOrWhiteSpace(item.Owner.SearchQuery) &&
-        item.ReadLine().Text.Contains(item.Owner.SearchQuery, StringComparison.OrdinalIgnoreCase);
-
-    private static string Normalize(MarkdownLine line)
+    /// <summary>Character offset nearest to a point in this block.</summary>
+    internal int OffsetAt(Point point)
     {
-        var text = line.Text;
-        if (line.Kind is >= MarkdownKind.Heading1 and <= MarkdownKind.Heading6) return MarkdownNavigation.HeadingText(line);
-        var trimmed = text.TrimStart();
-        return line.Kind switch
+        TextPart? nearest = null;
+        var nearestDistance = double.MaxValue;
+        foreach (var part in _parts)
         {
-            MarkdownKind.Quote => trimmed.TrimStart('>', ' '),
-            MarkdownKind.Bullet => trimmed.Length > 2 ? trimmed[2..].TrimStart() : string.Empty,
-            MarkdownKind.Task => trimmed[(trimmed.IndexOf(']') + 1)..].TrimStart(),
-            _ => trimmed
-        };
+            var x = TranslatePoint(point, part.Element).X;
+            var distance = x < 0 ? -x : Math.Max(0, x - part.Element.ActualWidth);
+            if (distance >= nearestDistance) continue;
+            nearest = part;
+            nearestDistance = distance;
+        }
+        return nearest?.OffsetAt(TranslatePoint(point, nearest.Element)) ?? 0;
     }
 
-    private static bool IsCompletedTask(string text)
+    /// <summary>Where the current search match is within this block, if it's here.</summary>
+    internal Rect? CurrentMatchBounds()
     {
-        var box = text.IndexOf('[') + 1;
-        return box > 0 && box < text.Length && text[box] is 'x' or 'X';
-    }
-}
-
-internal static class InlineFormatter
-{
-    private static readonly FontFamily MonoFont = new("Cascadia Mono, Consolas");
-
-    public static void Apply(TextBlock target, string input, Action<string>? navigate = null)
-    {
-        target.Inlines.Clear();
-        var plain = new System.Text.StringBuilder();
-        void Flush()
-        {
-            if (plain.Length == 0) return;
-            target.Inlines.Add(new Run(plain.ToString()));
-            plain.Clear();
-        }
-
-        var i = 0;
-        while (i < input.Length)
-        {
-            var ch = input[i];
-            if (ch == '\\' && i + 1 < input.Length && MarkdownTableLayout.IsEscapable(input[i + 1]))
-            {
-                plain.Append(input[i + 1]);
-                i += 2; continue;
-            }
-            if ((TryEmphasis(input, i, "**", out var boldEnd) || TryEmphasis(input, i, "__", out boldEnd)))
-            {
-                Flush();
-                target.Inlines.Add(new Bold(new Run(input[(i + 2)..boldEnd])));
-                i = boldEnd + 2; continue;
-            }
-            if (TryEmphasis(input, i, "~~", out var strikeEnd))
-            {
-                Flush();
-                target.Inlines.Add(new Run(input[(i + 2)..strikeEnd]) { TextDecorations = TextDecorations.Strikethrough });
-                i = strikeEnd + 2; continue;
-            }
-            if (ch == '`' && input.IndexOf('`', i + 1) is var codeEnd && codeEnd > i)
-            {
-                Flush();
-                var run = new Run(input[(i + 1)..codeEnd]) { FontFamily = MonoFont, FontSize = 13 };
-                run.SetResourceReference(TextElement.BackgroundProperty, "CodeBrush");
-                target.Inlines.Add(run); i = codeEnd + 1; continue;
-            }
-            if (ch == '[' || (ch == '!' && i + 1 < input.Length && input[i + 1] == '['))
-            {
-                var open = ch == '!' ? i + 1 : i;
-                var middle = input.IndexOf("](", open + 1, StringComparison.Ordinal);
-                var close = middle > open ? input.IndexOf(')', middle + 2) : -1;
-                if (close > middle && input.IndexOf(']', open + 1) == middle)
-                {
-                    Flush();
-                    var uriText = input[(middle + 2)..close].Trim();
-                    var space = uriText.IndexOf(' ');
-                    if (space > 0) uriText = uriText[..space]; // drop an optional "title"
-                    uriText = uriText.Trim('<', '>');
-                    var label = input[(open + 1)..middle];
-                    if (label.Length == 0) label = uriText;
-                    var link = new Hyperlink(new Run(label)) { ToolTip = uriText };
-                    link.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
-                    link.Click += (_, _) => navigate?.Invoke(uriText);
-                    target.Inlines.Add(link); i = close + 1; continue;
-                }
-            }
-            if (ch == '<' && input.IndexOf('>', i + 1) is var autoEnd && autoEnd > i)
-            {
-                var uriText = input[(i + 1)..autoEnd];
-                if (uriText.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                    uriText.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                    uriText.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
-                {
-                    Flush();
-                    var link = new Hyperlink(new Run(uriText));
-                    link.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
-                    link.Click += (_, _) => navigate?.Invoke(uriText);
-                    target.Inlines.Add(link); i = autoEnd + 1; continue;
-                }
-            }
-            if ((ch == '*' || ch == '_') && TryEmphasis(input, i, ch == '*' ? "*" : "_", out var italicEnd))
-            {
-                Flush();
-                target.Inlines.Add(new Italic(new Run(input[(i + 1)..italicEnd])));
-                i = italicEnd + 1; continue;
-            }
-
-            plain.Append(ch);
-            i++;
-        }
-        Flush();
+        if (_currentMatch is null || _parts.FirstOrDefault(part => _currentMatch.ContentStart.IsInSameDocument(part.Element.ContentStart)) is not { } part) return null;
+        var bounds = _currentMatch.ContentStart.GetCharacterRect(LogicalDirection.Forward);
+        bounds.Union(_currentMatch.ContentEnd.GetCharacterRect(LogicalDirection.Backward));
+        return bounds.IsEmpty ? null : part.Element.TransformToAncestor(this).TransformBounds(bounds);
     }
 
-    /// <summary>
-    /// Finds a closing delimiter for emphasis. Delimiters must hug their content ("* not emphasis *"),
-    /// and underscores never open or close inside a word, so snake_case_names stay intact.
-    /// </summary>
-    private static bool TryEmphasis(string text, int start, string delimiter, out int end)
+    protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
     {
-        end = -1;
-        var length = delimiter.Length;
-        if (!text.AsSpan(start).StartsWith(delimiter, StringComparison.Ordinal)) return false;
-        var contentStart = start + length;
-        if (contentStart >= text.Length || char.IsWhiteSpace(text[contentStart])) return false;
-        // A single '*' or '_' must not be part of a doubled delimiter.
-        if (length == 1 && text[contentStart] == delimiter[0]) return false;
-        var underscore = delimiter[0] == '_';
-        if (underscore && start > 0 && char.IsLetterOrDigit(text[start - 1])) return false;
+        base.OnRenderSizeChanged(sizeInfo);
+        DrawSelection();
+    }
 
-        var search = contentStart + 1;
-        while (search < text.Length)
+    private void DrawSelection() => DrawSelection(afterLayout: false);
+
+    private void DrawSelection(bool afterLayout)
+    {
+        using var drawing = _selectionVisual.RenderOpen();
+        if (_item?.Owner.Selection is not { } selection) return;
+        var (start, end) = selection;
+        if (_item.Index < start.Block || _item.Index > end.Block) return;
+        if (!IsArrangeValid)
         {
-            var candidate = text.IndexOf(delimiter, search, StringComparison.Ordinal);
-            if (candidate < 0) return false;
-            var after = candidate + length;
-            var valid = !char.IsWhiteSpace(text[candidate - 1]) &&
-                        (!underscore || after >= text.Length || !char.IsLetterOrDigit(text[after])) &&
-                        (length > 1 || after >= text.Length || text[after] != delimiter[0]);
-            if (valid) { end = candidate; return true; }
-            search = candidate + 1;
+            // The text was just rebuilt, so its positions aren't known until layout has run. Tried only once more,
+            // because a recycled block that's off screen may never be laid out.
+            if (!afterLayout) Dispatcher.BeginInvoke(() => DrawSelection(afterLayout: true), System.Windows.Threading.DispatcherPriority.Loaded);
+            return;
         }
-        return false;
+        var from = _item.Index == start.Block ? start.Offset : 0;
+        var to = _item.Index == end.Block ? end.Offset : int.MaxValue;
+        var brush = (Brush)FindResource("SelectionBrush");
+        foreach (var part in _parts)
+        {
+            if (!part.Element.IsDescendantOf(this)) continue;
+            var transform = part.Element.TransformToAncestor(this);
+            foreach (var rect in part.RectsFor(from, to)) drawing.DrawRectangle(brush, null, transform.TransformBounds(rect));
+        }
     }
 }

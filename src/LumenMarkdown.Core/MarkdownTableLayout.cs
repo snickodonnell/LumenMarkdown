@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace LumenMarkdown.Core;
 
 public static class MarkdownTableLayout
@@ -36,43 +34,4 @@ public static class MarkdownTableLayout
         for (var i = 0; i < count; i++) widths[i] = Math.Floor(widths[i]);
         return widths;
     }
-
-    /// <summary>Removes inline Markdown syntax so cell text can be measured as it will be displayed.</summary>
-    public static string ToPlainText(string inline)
-    {
-        if (inline.IndexOfAny(['*', '_', '`', '[', '~', '\\', '!']) < 0) return inline;
-        var result = new StringBuilder(inline.Length);
-        for (var i = 0; i < inline.Length; i++)
-        {
-            var ch = inline[i];
-            if (ch == '\\' && i + 1 < inline.Length && IsEscapable(inline[i + 1]))
-            {
-                result.Append(inline[++i]);
-                continue;
-            }
-            if (ch == '`')
-            {
-                var end = inline.IndexOf('`', i + 1);
-                if (end > i) { result.Append(inline, i + 1, end - i - 1); i = end; continue; }
-            }
-            if (ch == '[' || (ch == '!' && i + 1 < inline.Length && inline[i + 1] == '['))
-            {
-                var open = ch == '!' ? i + 1 : i;
-                var middle = inline.IndexOf("](", open + 1, StringComparison.Ordinal);
-                var close = middle > open ? inline.IndexOf(')', middle + 2) : -1;
-                if (close > middle && inline.IndexOf(']', open + 1) == middle)
-                {
-                    result.Append(inline, open + 1, middle - open - 1);
-                    i = close;
-                    continue;
-                }
-            }
-            if (ch is '*' or '~') continue;
-            if (ch == '_' && (i == 0 || i + 1 >= inline.Length || !char.IsLetterOrDigit(inline[i - 1]) || !char.IsLetterOrDigit(inline[i + 1]))) continue;
-            result.Append(ch);
-        }
-        return result.ToString();
-    }
-
-    public static bool IsEscapable(char value) => value < 128 && (char.IsPunctuation(value) || char.IsSymbol(value));
 }

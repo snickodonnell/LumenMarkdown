@@ -24,6 +24,7 @@ internal sealed class TestContext(string directory)
     public DocumentView View => Descendants<DocumentView>(Tabs).First();
     public ListBox Lines => Descendants<ListBox>(View).First();
     public ScrollViewer Scroller => Descendants<ScrollViewer>(Lines).First();
+    public ScrollContentPresenter Page => Descendants<ScrollContentPresenter>(Scroller).First();
 
     public void Log(string message) => File.AppendAllText(Path.Combine(directory, "log.txt"), $"      {message}\n");
 
@@ -94,7 +95,7 @@ internal sealed class TestContext(string directory)
     {
         var indexes = Descendants<MarkdownBlockView>(Lines)
             .Where(block => block.IsVisible && block.DataContext is DocumentLineItem)
-            .Where(block => block.TranslatePoint(new Point(), Scroller).Y is var y && y + block.ActualHeight > 0 && y < Scroller.ViewportHeight)
+            .Where(block => block.TranslatePoint(new Point(), Page).Y is var y && y + block.ActualHeight > 0 && y < Page.ActualHeight)
             .Select(block => ((DocumentLineItem)block.DataContext).Index).ToList();
         return indexes.Count == 0 ? (-1, -1) : (indexes.Min(), indexes.Max());
     }
@@ -103,6 +104,25 @@ internal sealed class TestContext(string directory)
 
     public string VisibleText() => string.Join("\n", Descendants<TextBlock>(View).Where(text => text.IsVisible)
         .Select(text => new System.Windows.Documents.TextRange(text.ContentStart, text.ContentEnd).Text));
+
+    /// <summary>Position of a character, relative to the document area, given the start of the run it's in.</summary>
+    public Point PointOf(string text, int offset)
+    {
+        foreach (var block in Descendants<TextBlock>(Lines))
+            foreach (var run in Runs(block).Where(run => run.Text.StartsWith(text)))
+            {
+                var rect = run.ContentStart.GetPositionAtOffset(offset)!.GetCharacterRect(System.Windows.Documents.LogicalDirection.Forward);
+                return block.TranslatePoint(new Point(rect.X + 0.5, rect.Y + rect.Height / 2), Lines);
+            }
+        throw new InvalidOperationException($"\"{text}\" is not shown.");
+    }
+
+    public static IEnumerable<System.Windows.Documents.Run> Runs(TextBlock text)
+    {
+        for (var at = text.ContentStart; at is not null && at.CompareTo(text.ContentEnd) < 0; at = at.GetNextContextPosition(System.Windows.Documents.LogicalDirection.Forward))
+            if (at.GetPointerContext(System.Windows.Documents.LogicalDirection.Forward) == System.Windows.Documents.TextPointerContext.Text &&
+                at.Parent is System.Windows.Documents.Run run) yield return run;
+    }
 
     public void PressKey(int virtualKey)
     {

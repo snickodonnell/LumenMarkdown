@@ -41,9 +41,13 @@ public partial class MainWindow : Window
         Drop += OnDrop;
         Closing += OnClosing;
         Loaded += OnLoaded;
-        SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowProc);
+        SourceInitialized += (_, _) =>
+        {
+            HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowProc);
+            RestoreWindowBounds();
+        };
         StateChanged += (_, _) => UpdateFrameForState();
-        RestoreWindowBounds();
+        if (_session?.Maximized == true) WindowState = WindowState.Maximized;
         UpdateWindowState();
         UpdateFrameForState();
     }
@@ -86,8 +90,7 @@ public partial class MainWindow : Window
         var opened = _initialPaths.Where(File.Exists).Select(path => FindTab(path) ?? AddTab(path)).ToList();
 
         var active = opened.LastOrDefault();
-        if (active is null && _session is { } session && session.ActiveIndex >= 0 && session.ActiveIndex < sessionPaths.Length)
-            active = FindTab(sessionPaths[session.ActiveIndex]);
+        if (active is null && _session?.ActivePath is { } activePath) active = FindTab(activePath);
         active ??= _tabs.FirstOrDefault();
         if (active is null) return;
         DocumentTabs.SelectedItem = active;
@@ -122,10 +125,11 @@ public partial class MainWindow : Window
     {
         var tab = new DocumentTab(path);
         // Used once: reopening a file later in this session shouldn't jump to where the last session left it.
-        if (_session?.ScrollOffsets.Remove(tab.Path, out var offset) == true) tab.ScrollOffset = Math.Max(0, offset);
+        if (_session?.Positions.Remove(tab.Path, out var position) == true) tab.Position = position;
         tab.PropertyChanged += Tab_PropertyChanged;
         tab.ExternalChanged += Tab_ExternalChanged;
         tab.LinkRequested += Tab_LinkRequested;
+        tab.CodeCopyRequested += Tab_CodeCopyRequested;
         _tabs.Add(tab);
         return tab;
     }
@@ -225,6 +229,8 @@ public partial class MainWindow : Window
         RevealMenu.IsEnabled = hasActive;
         CopyPathMenu.IsEnabled = hasActive;
         CopyRawMenu.IsEnabled = hasActive;
+        CopyMenu.IsEnabled = (DocumentTabs.SelectedItem as DocumentTab)?.Selection is not null;
+        SelectAllMenu.IsEnabled = hasActive;
         CloseTabMenu.IsEnabled = hasActive;
         CloseAllMenu.IsEnabled = _tabs.Count > 0;
 
@@ -333,6 +339,27 @@ public partial class MainWindow : Window
         catch { StatusText.Text = "Could not access the clipboard."; }
     }
 
+    private void SelectAll_Click(object sender, RoutedEventArgs e) => (DocumentTabs.SelectedItem as DocumentTab)?.SelectAll();
+
+    private async void Copy_Click(object sender, RoutedEventArgs e)
+    {
+        if (DocumentTabs.SelectedItem is DocumentTab { Selection: not null } tab) await CopyTextAsync(tab.GetSelectedTextAsync, "Copied");
+    }
+
+    private async void Tab_CodeCopyRequested(DocumentTab tab, int fence) => await CopyTextAsync(() => tab.GetCodeAsync(fence), "Code copied");
+
+    private async Task CopyTextAsync(Func<Task<string>> read, string message)
+    {
+        try
+        {
+            var text = await read();
+            if (text.Length == 0) return;
+            Clipboard.SetText(text);
+            ShowToast(message);
+        }
+        catch (Exception ex) when (DocumentTab.IsFileUnavailable(ex) || ex is ExternalException) { ShowToast("Could not copy", failed: true); }
+    }
+
     private async void CopyRaw_Click(object sender, RoutedEventArgs e)
     {
         if (DocumentTabs.SelectedItem is DocumentTab tab) await CopyRawMarkdownAsync(tab);
@@ -364,6 +391,7 @@ public partial class MainWindow : Window
         tab.PropertyChanged -= Tab_PropertyChanged;
         tab.ExternalChanged -= Tab_ExternalChanged;
         tab.LinkRequested -= Tab_LinkRequested;
+        tab.CodeCopyRequested -= Tab_CodeCopyRequested;
         _tabs.RemoveAt(index);
         tab.Dispose();
         if (wasSelected && _tabs.Count > 0) DocumentTabs.SelectedIndex = Math.Min(index, _tabs.Count - 1);
@@ -373,6 +401,11 @@ public partial class MainWindow : Window
     private void DocumentTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         UpdateWindowState();
+        // The new tab's header exists only after the next layout pass.
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (DocumentTabs.SelectedItem is { } selected) (DocumentTabs.ItemContainerGenerator.ContainerFromItem(selected) as FrameworkElement)?.BringIntoView();
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
         if (FindPanel.Visibility == Visibility.Visible && DocumentTabs.SelectedItem is DocumentTab tab)
         {
             _settingFindText = true;
@@ -380,6 +413,14 @@ public partial class MainWindow : Window
             _settingFindText = false;
             UpdateFindCount(tab);
         }
+    }
+
+    /// <summary>The tab strip has no scroll bar, so the wheel moves along it.</summary>
+    private void TabStrip_MouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        var strip = (ScrollViewer)sender;
+        strip.ScrollToHorizontalOffset(strip.HorizontalOffset - e.Delta);
+        e.Handled = true;
     }
 
     private void Tab_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -393,6 +434,7 @@ public partial class MainWindow : Window
         var active = DocumentTabs.SelectedItem as DocumentTab;
         EmptyState.Visibility = _tabs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         DocumentTabs.Visibility = _tabs.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (_tabs.Count == 0 && FindPanel.Visibility == Visibility.Visible) CloseFind();
         FileTitle.Text = active?.Title ?? "Lumen Markdown";
         StatusText.Text = active?.Status ?? "Ready";
         Title = active is null
@@ -406,9 +448,9 @@ public partial class MainWindow : Window
     private void ApplyTheme()
     {
         var colors = _dark
-            ? new[] { "#202123", "#2A2B2E", "#343538", "#ECECF1", "#A9A9B2", "#3D3E42", "#2D2E32", "#19C597" }
-            : new[] { "#F7F7F5", "#FFFFFF", "#ECECEA", "#202123", "#6F7074", "#DEDEDA", "#EEEEEA", "#10A37F" };
-        var keys = new[] { "PageBrush", "SurfaceBrush", "HoverBrush", "TextBrush", "MutedTextBrush", "SubtleBrush", "CodeBrush", "AccentBrush" };
+            ? new[] { "#202123", "#2A2B2E", "#343538", "#ECECF1", "#A9A9B2", "#3D3E42", "#2D2E32", "#19C597", "#5C4B12", "#9A5B00", "#59419BFF" }
+            : new[] { "#F7F7F5", "#FFFFFF", "#ECECEA", "#202123", "#6F7074", "#DEDEDA", "#EEEEEA", "#10A37F", "#FFE9A3", "#FFB13B", "#4D2968C0" };
+        var keys = new[] { "PageBrush", "SurfaceBrush", "HoverBrush", "TextBrush", "MutedTextBrush", "SubtleBrush", "CodeBrush", "AccentBrush", "MatchBrush", "CurrentMatchBrush", "SelectionBrush" };
         for (var i = 0; i < keys.Length; i++) Application.Current.Resources[keys[i]] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i]));
         ThemeButton.Content = _dark ? "☀" : "☾";
     }
@@ -422,12 +464,10 @@ public partial class MainWindow : Window
 
     private async void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.A && Keyboard.FocusedElement is not TextBox &&
-            DocumentTabs.SelectedItem is DocumentTab copyTab)
-        {
-            e.Handled = true;
-            await CopyRawMarkdownAsync(copyTab);
-        }
+        var inTextBox = Keyboard.FocusedElement is TextBoxBase;
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.A && !inTextBox) { e.Handled = true; SelectAll_Click(sender, e); }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.C or Key.Insert && !inTextBox) { e.Handled = true; Copy_Click(sender, e); }
+        else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.C) { e.Handled = true; CopyRaw_Click(sender, e); }
         else if (IsReadingKey(e) && FindVisualChild<DocumentView>(DocumentTabs) is { } view && view.ScrollByKey(e.Key, Keyboard.Modifiers)) e.Handled = true;
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.F) { e.Handled = true; ShowFind(); }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.O) { e.Handled = true; Open_Click(sender, e); }
@@ -472,7 +512,7 @@ public partial class MainWindow : Window
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            ShowToast("Copy failed");
+            ShowToast("Copy failed", failed: true);
             MessageBox.Show(this, ex.Message, "Lumen Markdown", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
@@ -483,11 +523,18 @@ public partial class MainWindow : Window
         FindPanel.Visibility = Visibility.Visible;
         FindBox.Focus();
         FindBox.SelectAll();
+        // Closing the panel cleared the search but the box keeps its text, so search again.
+        if (DocumentTabs.SelectedItem is DocumentTab tab && tab.SearchQuery != FindBox.Text) StartSearch();
     }
 
-    private async void FindBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void FindBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_settingFindText || DocumentTabs.SelectedItem is not DocumentTab tab) return;
+        if (!_settingFindText) StartSearch();
+    }
+
+    private async void StartSearch()
+    {
+        if (DocumentTabs.SelectedItem is not DocumentTab tab) return;
         _findCancellation?.Cancel();
         _findCancellation?.Dispose();
         _findCancellation = CancellationTokenSource.CreateLinkedTokenSource(tab.Cancellation.Token);
@@ -506,14 +553,14 @@ public partial class MainWindow : Window
         if (!ReferenceEquals(DocumentTabs.SelectedItem, tab)) return;
         UpdateFindCount(tab);
         if (!completed) FindCountText.Text = "Unavailable";
-        if (navigateToFirst && tab.CurrentSearchLine >= 0) ScrollToLine(tab.CurrentSearchLine, onlyIfHidden: true);
+        if (navigateToFirst) FindVisualChild<DocumentView>(DocumentTabs)?.ScrollToMatch();
     }
 
     private void UpdateFindCount(DocumentTab tab)
     {
-        FindCountText.Text = tab.SearchMatches.Count == 0
-            ? "0 results"
-            : $"{Math.Max(1, tab.CurrentSearchMatch + 1)} of {tab.SearchMatches.Count:N0}";
+        FindCountText.Text = tab.SearchQuery.Length == 0 ? string.Empty
+            : tab.SearchMatchCount == 0 ? "0 results"
+            : $"{tab.CurrentSearchMatch + 1:N0} of {tab.SearchMatchCount:N0}{(tab.HasMoreMatches ? "+" : "")}";
     }
 
     private void FindBox_KeyDown(object sender, KeyEventArgs e)
@@ -529,16 +576,17 @@ public partial class MainWindow : Window
     private void MoveFind(bool previous)
     {
         if (DocumentTabs.SelectedItem is not DocumentTab tab) return;
-        var line = tab.MoveSearch(previous);
+        tab.MoveSearch(previous);
         UpdateFindCount(tab);
-        if (line >= 0) ScrollToLine(line, onlyIfHidden: true);
+        FindVisualChild<DocumentView>(DocumentTabs)?.ScrollToMatch();
     }
 
     private void CloseFind()
     {
         FindPanel.Visibility = Visibility.Collapsed;
         _findCancellation?.Cancel();
-        if (DocumentTabs.SelectedItem is DocumentTab tab) _ = tab.SearchAsync(string.Empty, tab.Cancellation.Token);
+        // Each tab keeps its own search while the panel is open, so all of them lose their highlights with it.
+        foreach (var tab in _tabs.Where(tab => tab.SearchQuery.Length > 0)) _ = tab.SearchAsync(string.Empty, tab.Cancellation.Token);
         DocumentTabs.Focus();
     }
 
@@ -570,7 +618,7 @@ public partial class MainWindow : Window
             element = VisualTreeHelper.GetParent(element);
         if (element is ListBoxItem { DataContext: HeadingItem heading })
         {
-            ScrollToLine(heading.LineIndex, onlyIfHidden: false);
+            ScrollToLine(heading.LineIndex);
             OutlinePopup.IsOpen = false;
         }
     }
@@ -589,10 +637,7 @@ public partial class MainWindow : Window
         DocumentTabs.SelectedIndex = (current + direction + _tabs.Count) % _tabs.Count;
     }
 
-    private void ScrollToLine(int line, bool onlyIfHidden)
-    {
-        if (FindVisualChild<DocumentView>(DocumentTabs) is { } view) view.ScrollToLine(line, onlyIfHidden);
-    }
+    private void ScrollToLine(int line) => FindVisualChild<DocumentView>(DocumentTabs)?.ScrollToLine(line);
 
     /// <summary>Asks a yes/no question; replaceable so tests never wait on a dialog.</summary>
     internal Func<string, bool> Confirm { get; set; }
@@ -629,7 +674,7 @@ public partial class MainWindow : Window
                     : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(tab.Path)!, decodedPath));
             if (MarkdownLinkPolicy.NeedsNetworkConsent(tab.Path, resolved) &&
                 !Confirm($"This link points to another computer on the network:\n\n{resolved}\n\nOpening it sends your Windows sign-in to that computer. Continue?")) return;
-            if (!File.Exists(resolved)) { ShowToast("Linked file not found"); return; }
+            if (!File.Exists(resolved)) { ShowToast("Linked file not found", failed: true); return; }
 
             switch (MarkdownLinkPolicy.ActionFor(resolved))
             {
@@ -647,17 +692,16 @@ public partial class MainWindow : Window
                     break;
             }
         }
-        catch { ShowToast("Could not open link"); }
+        catch { ShowToast("Could not open link", failed: true); }
     }
 
     private async Task NavigateToHeadingAsync(DocumentTab tab, string fragment)
     {
-        var slug = MarkdownNavigation.HeadingSlug(Uri.UnescapeDataString(fragment));
         var headings = await tab.GetHeadingsAsync(tab.Cancellation.Token);
-        var heading = headings.FirstOrDefault(item => item.Slug.Equals(slug, StringComparison.OrdinalIgnoreCase));
-        if (heading is null) { ShowToast("Heading not found"); return; }
+        var index = MarkdownNavigation.FindHeading(headings.Select(heading => heading.Slug).ToArray(), fragment);
+        if (index < 0) { ShowToast("Heading not found", failed: true); return; }
         if (!ReferenceEquals(DocumentTabs.SelectedItem, tab)) DocumentTabs.SelectedItem = tab;
-        ScrollToLine(heading.LineIndex, onlyIfHidden: false);
+        ScrollToLine(headings[index].LineIndex);
     }
 
     private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
@@ -671,10 +715,12 @@ public partial class MainWindow : Window
         return null;
     }
 
-    private async void ShowToast(string message)
+    private async void ShowToast(string message, bool failed = false)
     {
         var generation = ++_toastGeneration;
         CopyToastText.Text = message;
+        CopyToastIcon.Text = failed ? "⚠" : "✓";
+        CopyToastIcon.SetResourceReference(TextBlock.ForegroundProperty, failed ? "TextBrush" : "AccentBrush");
         CopyToast.Visibility = Visibility.Visible;
         CopyToast.BeginAnimation(OpacityProperty, null);
         CopyToast.Opacity = 0;
@@ -696,37 +742,44 @@ public partial class MainWindow : Window
     private void Maximize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
+    /// <summary>
+    /// WPF's own Left and Top depend on the scale of whichever monitor the window is on, so the position goes through
+    /// Windows instead. Windows also moves the window back into view if its monitor is gone.
+    /// </summary>
     private void RestoreWindowBounds()
     {
-        if (_session is null || _session.Width < MinWidth || _session.Height < MinHeight) return;
-        Width = Math.Min(_session.Width, SystemParameters.VirtualScreenWidth);
-        Height = Math.Min(_session.Height, SystemParameters.VirtualScreenHeight);
-        var right = SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth;
-        var bottom = SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight;
-        if (_session.Left < right - 80 && _session.Left + Width > SystemParameters.VirtualScreenLeft + 80 &&
-            _session.Top < bottom - 60 && _session.Top + Height > SystemParameters.VirtualScreenTop + 60)
+        if (_session?.Bounds is not [var left, var top, var right, var bottom] || right <= left || bottom <= top) return;
+        var handle = new WindowInteropHelper(this).Handle;
+        const int SW_HIDE = 0; // Show() makes the window visible, or maximizes it, once it's in place.
+        var placement = new NativeMethods.WINDOWPLACEMENT
         {
-            WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = _session.Left;
-            Top = _session.Top;
-        }
-        if (_session.Maximized) WindowState = WindowState.Maximized;
+            length = Marshal.SizeOf<NativeMethods.WINDOWPLACEMENT>(), showCmd = SW_HIDE,
+            ptMinPosition = new NativeMethods.POINT { X = -1, Y = -1 }, ptMaxPosition = new NativeMethods.POINT { X = -1, Y = -1 },
+            rcNormalPosition = new NativeMethods.RECT { Left = left, Top = top, Right = right, Bottom = bottom }
+        };
+        NativeMethods.SetWindowPlacement(handle, ref placement);
+        // Arriving on a monitor with another scale resizes the window; the second call restores the saved size.
+        NativeMethods.SetWindowPlacement(handle, ref placement);
+    }
+
+    private int[]? CurrentBounds()
+    {
+        var placement = new NativeMethods.WINDOWPLACEMENT { length = Marshal.SizeOf<NativeMethods.WINDOWPLACEMENT>() };
+        if (!NativeMethods.GetWindowPlacement(new WindowInteropHelper(this).Handle, ref placement)) return null;
+        var bounds = placement.rcNormalPosition;
+        return [bounds.Left, bounds.Top, bounds.Right, bounds.Bottom];
     }
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
         _findCancellation?.Cancel();
-        _findCancellation?.Dispose();
-        var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, ActualWidth, ActualHeight) : RestoreBounds;
+        FindPanel.Visibility = Visibility.Collapsed;
         Settings.SaveSession(new SessionState
         {
             Paths = _tabs.Select(tab => tab.Path).ToArray(),
-            ActiveIndex = Math.Max(0, DocumentTabs.SelectedIndex),
-            ScrollOffsets = _tabs.ToDictionary(tab => tab.Path, tab => tab.ScrollOffset, StringComparer.OrdinalIgnoreCase),
-            Left = bounds.Left,
-            Top = bounds.Top,
-            Width = bounds.Width,
-            Height = bounds.Height,
+            ActivePath = (DocumentTabs.SelectedItem as DocumentTab)?.Path,
+            Positions = _tabs.ToDictionary(tab => tab.Path, tab => tab.Position, StringComparer.OrdinalIgnoreCase),
+            Bounds = CurrentBounds(),
             Maximized = WindowState == WindowState.Maximized
         });
         foreach (var tab in _tabs.ToArray())
@@ -734,6 +787,7 @@ public partial class MainWindow : Window
             tab.PropertyChanged -= Tab_PropertyChanged;
             tab.ExternalChanged -= Tab_ExternalChanged;
             tab.LinkRequested -= Tab_LinkRequested;
+            tab.CodeCopyRequested -= Tab_CodeCopyRequested;
             tab.Dispose();
         }
         _tabs.Clear();

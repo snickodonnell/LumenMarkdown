@@ -1,10 +1,11 @@
 namespace LumenMarkdown.Core;
 
 /// <summary>One displayed block: a byte range that covers one source line, or several that flow together.</summary>
+/// <param name="Line">Source line the block starts on, counted from zero.</param>
 /// <param name="ListIndent">0 outside lists; otherwise one more than the column of the owning list marker.</param>
 /// <param name="Strip">Columns of indentation to remove from code.</param>
 internal readonly record struct BlockDescriptor(
-    long Offset, int Length, MarkdownKind Kind, byte ListIndent, byte Strip, bool MultiLine);
+    long Offset, int Length, int Line, MarkdownKind Kind, byte ListIndent, byte Strip, bool MultiLine);
 
 /// <summary>
 /// Turns source lines into display blocks in a single forward pass. Wrapped lines join the paragraph, list item or
@@ -34,9 +35,13 @@ internal sealed class MarkdownBlockIndexer(int capacity)
     private TableState _table;
     private bool _candidateContinuesText;
     private bool _html;
+    private bool _comment;
     private int _frontMatterLines;
 
     public int LineCount { get; private set; }
+
+    /// <summary>Destinations of "[label]: url" definitions, by normalized label.</summary>
+    public Dictionary<string, string> References { get; } = [];
 
     public void ExpectFrontMatter(int lines) => _frontMatterLines = lines;
 
@@ -46,7 +51,7 @@ internal sealed class MarkdownBlockIndexer(int capacity)
         if (_blocks.Count == 0)
         {
             LineCount = 1;
-            _blocks.Add(new BlockDescriptor(0, 0, MarkdownKind.Blank, 0, 0, false));
+            _blocks.Add(new BlockDescriptor(0, 0, 0, MarkdownKind.Blank, 0, 0, false));
         }
         return _blocks.ToArray();
     }
@@ -70,6 +75,13 @@ internal sealed class MarkdownBlockIndexer(int capacity)
             var closes = MarkdownSyntax.IsFenceClose(text, _fenceMarker, _fenceLength);
             Emit(closes ? MarkdownKind.CodeFenceEnd : MarkdownKind.Code, offset, line.Length, _fenceIndent, _fenceStrip);
             if (closes) _fenceLength = 0;
+            return;
+        }
+
+        if (_comment)
+        {
+            _comment = text.IndexOf("-->"u8) < 0;
+            Emit(MarkdownKind.Hidden, offset, 0);
             return;
         }
 
@@ -155,6 +167,21 @@ internal sealed class MarkdownBlockIndexer(int capacity)
             return;
         }
 
+        if (text.StartsWith("<!--"u8) && (text.IndexOf("-->"u8) is var commentEnd && (commentEnd < 0 || commentEnd == text.Length - 3)))
+        {
+            _comment = commentEnd < 0;
+            Emit(MarkdownKind.Hidden, offset, 0);
+            return;
+        }
+
+        if (_open == OpenText.None && text[0] == (byte)'[' &&
+            MarkdownLinkTarget.TryReadDefinition(System.Text.Encoding.UTF8.GetString(text), out var label, out var target))
+        {
+            References.TryAdd(label, target);
+            Emit(MarkdownKind.Hidden, offset, 0);
+            return;
+        }
+
         if (MarkdownSyntax.HasPipe(text))
         {
             if (inTable)
@@ -166,17 +193,16 @@ internal sealed class MarkdownBlockIndexer(int capacity)
             // Only the next line tells a table header from prose, so remember how to undo this.
             _candidateContinuesText = CanContinue(offset, line.Length);
             if (!_candidateContinuesText) CloseListsAfter(columns);
-            _blocks.Add(new BlockDescriptor(offset, line.Length, MarkdownKind.Table, CurrentListIndent, 0, false));
+            _blocks.Add(new BlockDescriptor(offset, line.Length, LineCount - 1, MarkdownKind.Table, CurrentListIndent, 0, false));
             _table = TableState.Candidate;
             return;
         }
 
         if (MarkdownSyntax.IsHtmlBlock(text)) _html = true;
-        var standsAlone = _html || (_open == OpenText.None && MarkdownSyntax.IsLinkDefinition(text));
-        if (!standsAlone && TryContinue(offset, line.Length)) return;
+        if (!_html && TryContinue(offset, line.Length)) return;
         CloseListsAfter(columns);
         Emit(MarkdownKind.Paragraph, offset, line.Length, CurrentListIndent);
-        if (!standsAlone) Open(OpenText.Paragraph);
+        if (!_html) Open(OpenText.Paragraph);
     }
 
     private void AddQuote(ReadOnlySpan<byte> text, long offset, int length, int columns)
@@ -253,7 +279,7 @@ internal sealed class MarkdownBlockIndexer(int capacity)
     private void Emit(MarkdownKind kind, long offset, int length, byte listIndent = 0, byte strip = 0)
     {
         _open = OpenText.None;
-        _blocks.Add(new BlockDescriptor(offset, length, kind, listIndent, strip, false));
+        _blocks.Add(new BlockDescriptor(offset, length, LineCount - 1, kind, listIndent, strip, false));
     }
 
     private void Open(OpenText kind)

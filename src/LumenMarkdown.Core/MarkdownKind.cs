@@ -21,7 +21,9 @@ public enum MarkdownKind : byte
     TableHeader,
     TableDelimiter,
     CodeFenceEnd,
-    IndentedCode
+    IndentedCode,
+    /// <summary>Comments and link definitions, which are never shown.</summary>
+    Hidden
 }
 
 /// <param name="ListIndent">0 outside lists; otherwise one more than the column of the owning list marker.</param>

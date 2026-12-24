@@ -3,7 +3,7 @@ using System.Text;
 using LumenMarkdown.Core;
 
 var failures = new List<string>();
-void Check(bool condition, string name) { if (!condition) failures.Add(name); }
+void Check(bool condition, string name, object? actual = null) { if (!condition) failures.Add(actual is null ? name : $"{name} (was {actual})"); }
 
 // Compares the displayed blocks of a document with "Kind" or "Kind:text" expectations.
 void Blocks(string name, string markdown, params string[] expected)
@@ -42,7 +42,7 @@ Blocks("blocks end a paragraph", "text\n# H\ntext\n- b\n\ntext\n> q\n\ntext\n```
 Blocks("indented line continues a paragraph", "text\n      more", "Paragraph:text more");
 Blocks("a number does not start a list mid-paragraph", "in the year\n1985. It was", "Paragraph:in the year 1985. It was");
 Blocks("underlined headings", "A title\n===\n\nSub\n---\ntext", "Heading1:A title", "Blank", "Heading2:Sub", "Paragraph:text");
-Blocks("HTML lines and link definitions stay separate", "<details>\n<summary>x</summary>\n\n[a]: http://a\n[b]: http://b", "Paragraph", "Paragraph", "Blank", "Paragraph", "Paragraph");
+Blocks("HTML lines and link definitions stay separate", "<details>\n<summary>x</summary>\n\n[a]: http://a\n[b]: http://b", "Paragraph", "Paragraph", "Blank", "Hidden", "Hidden");
 Blocks("front matter", "---\ntitle: x\ntags: y\n---\n# H", "CodeFence", "Code:title: x", "Code:tags: y", "CodeFenceEnd", "Heading1");
 Blocks("opening rule is not front matter", "---\nplain text\n\n# H", "Rule", "Paragraph", "Blank", "Heading1");
 
@@ -91,13 +91,81 @@ Check(MarkdownTableParser.GetAlignments("| :--- | ---: | :---: |").SequenceEqual
     MarkdownColumnAlignment.Left, MarkdownColumnAlignment.Right, MarkdownColumnAlignment.Center]), "table alignments");
 Check(MarkdownNavigation.HeadingText(new MarkdownLine(MarkdownKind.Heading2, "## Fast reader ##")) == "Fast reader", "heading display text");
 Check(MarkdownNavigation.HeadingText(new MarkdownLine(MarkdownKind.Heading2, "## Learn C#")) == "Learn C#", "heading keeps trailing hash in text");
-Check(MarkdownTableLayout.ToPlainText("**Bold** [link](https://x.y) `code` snake_case \\| ~~old~~") == "Bold link code snake_case | old",
+Check(MarkdownInlines.PlainText("**Bold** [link](https://x.y) `code` snake_case \\| ~~old~~") == "Bold link code snake_case | old",
     "table cell plain text");
 Check(MarkdownTableLayout.ResolveColumnWidths([50, 80], [30, 40], 500).SequenceEqual([50d, 80d]), "compact table keeps natural widths");
 var shared = MarkdownTableLayout.ResolveColumnWidths([100, 900], [60, 100], 500);
 Check(shared.Sum() <= 500 && shared[0] >= 60 && shared[1] > shared[0], "wide table shares available space");
 Check(MarkdownTableLayout.ResolveColumnWidths([400, 400], [300, 300], 500).SequenceEqual([300d, 300d]), "overflowing table keeps minimum widths");
-Check(MarkdownNavigation.HeadingSlug("Fast & Friendly Reader!") == "fast-friendly-reader", "heading anchor slug");
+Check(MarkdownNavigation.HeadingSlug("Fast & Friendly Reader!") == "fast--friendly-reader", "heading anchor slug");
+var slugs = MarkdownNavigation.UniqueSlugs(["Setup", "Foo - Bar", "Setup", "Setup 1", "Setup"]);
+Check(slugs is ["setup", "foo---bar", "setup-1", "setup-1-1", "setup-2"], "repeated headings are numbered", string.Join(",", slugs));
+Check(MarkdownNavigation.FindHeading(slugs, "setup-2") == 4 && MarkdownNavigation.FindHeading(slugs, "Foo-Bar") == 1 && MarkdownNavigation.FindHeading(slugs, "none") == -1, "heading lookup, exact and loose");
+
+// Inline formatting, written as a compact tree.
+var references = new Dictionary<string, string> { ["DOCS"] = "https://d.example/a" };
+foreach (var (markdown, expected) in new[]
+{
+    ("**[bold link](a.md)**", "<b><a=a.md>bold link</></>"),
+    ("[**bold** `code`](a.md)", "<a=a.md><b>bold</> <code>code</></>"),
+    ("***both***", "<i><b>both</></>"),
+    ("**a *b* c**", "<b>a <i>b</> c</>"),
+    ("*a **b** c*", "<i>a <b>b</> c</>"),
+    ("~~old **x**~~ ~single~", "<s>old <b>x</></> ~single~"),
+    ("snake_case_name and __init__", "snake_case_name and <b>init</>"),
+    ("2 * 3 * 4 and a*b", "2 * 3 * 4 and a*b"),
+    ("[wiki](https://en.example/Foo_(bar)) x", "<a=https://en.example/Foo_(bar)>wiki</> x"),
+    ("[t](a.md \"title (x)\")", "<a=a.md>t</>"),
+    ("[t](<my file.md>) [u](my file.md)", "<a=my file.md>t</> <a=my file.md>u</>"),
+    ("[![Build](b.svg)](https://ci.example)", "<a=https://ci.example><img=b.svg>Build</></>"),
+    ("[Docs] and [the docs][docs] and [x][nope]", "<a=https://d.example/a>Docs</> and <a=https://d.example/a>the docs</> and [x][nope]"),
+    ("see https://x.example/a_b_c. (www.y.example)", "see <a=https://x.example/a_b_c>https://x.example/a_b_c</>. (<a=https://www.y.example>www.y.example</>)"),
+    ("<https://x.example> <me@x.example>", "<a=https://x.example>https://x.example</> <a=mailto:me@x.example>me@x.example</>"),
+    ("a<br>b<br/>c", "a\nb\nc"),
+    ("&copy; &amp; &nope; AT&T", "© & &nope; AT&T"),
+    ("a <!-- hidden --> b", "a  b"),
+    ("<b>x</b> <kbd>Ctrl</kbd> List<T> <a href=\"q.md\">q</a>", "<b>x</> <code>Ctrl</> List<T> <a=q.md>q</>"),
+    ("`a **b**` \\*c\\* `` ` ``", "<code>a **b**</> *c* <code>`</>"),
+    ("**unclosed and `tick", "**unclosed and `tick"),
+    ("[a](b", "[a](b"), ("![", "!["), ("<", "<"), ("&", "&"), ("\\", "\\"), ("**", "**"), ("[]()", "<a=></>")
+})
+{
+    var actual = Show(MarkdownInlines.Parse(markdown, references));
+    Check(actual == expected, $"inline {markdown}", actual);
+}
+
+static string Show(IEnumerable<InlineNode> nodes) => string.Concat(nodes.Select(node => node.Kind switch
+{
+    InlineKind.Text => node.Text + Show(node.Children),
+    InlineKind.Code => $"<code>{node.Text}</>",
+    InlineKind.Bold => $"<b>{Show(node.Children)}</>",
+    InlineKind.Italic => $"<i>{Show(node.Children)}</>",
+    InlineKind.Strikethrough => $"<s>{Show(node.Children)}</>",
+    InlineKind.Image => $"<img={node.Target}>{node.Text}</>",
+    _ => $"<a={node.Target}>{Show(node.Children)}</>"
+}));
+
+// Hostile input must neither fail nor take noticeable time.
+var hostileTimer = Stopwatch.StartNew();
+foreach (var piece in new[] { "*", "_a", "[", "![", "**a", "`", "<", "&", "[a](", "*a_", "``a`", "<b>", "~~" })
+    _ = MarkdownInlines.Parse(string.Concat(Enumerable.Repeat(piece, 30_000 / piece.Length)), references);
+Check(hostileTimer.Elapsed < TimeSpan.FromSeconds(5), "pathological inline input", hostileTimer.ElapsedMilliseconds);
+
+using (var linked = MarkdownDocumentSource.FromText("Intro\n\n[Docs]: https://d.example \"T\"\n[^1]: note\n[Note]: read this first\n<!-- a\nb -->\nEnd\n"))
+{
+    Check(linked.References.Count == 1 && linked.References["DOCS"] == "https://d.example", "link definitions", linked.References.Count);
+    Check(linked.KindAt(2) == MarkdownKind.Hidden && linked.DisplayText(2).Length == 0, "definitions are hidden");
+    Check(Enumerable.Range(0, linked.Count).Count(i => linked.KindAt(i) == MarkdownKind.Hidden) == 3, "comments are hidden");
+    Check(linked.DisplayText(linked.Count - 1) == "End" && linked.BlockAtLine(7) == linked.Count - 1 && linked.LineAt(linked.Count - 1) == 7, "source line of a block", linked.LineAt(linked.Count - 1));
+}
+
+using (var copyable = MarkdownDocumentSource.FromText("# Title\n\nSome **bold** text\n\n- one\n- [x] two\n\n| A | B |\n| - | - |\n| 1 | `2` |\n"))
+{
+    var everything = MarkdownSelection.Copy(copyable, default, new TextPosition(copyable.Count, 0));
+    Check(everything == "Title\r\n\r\nSome bold text\r\n\r\n- one\r\n- [x] two\r\n\r\nA\tB\r\n1\t2", "copy everything", everything);
+    Check(MarkdownSelection.Copy(copyable, new TextPosition(2, 5), new TextPosition(2, 9)) == "bold", "copy part of a block");
+}
+Check(MarkdownSelection.WordAt("one two_3, x", 5) == (4, 9), "word bounds");
 Check(MarkdownNavigation.HeadingSlug("Café déjà vu") == "café-déjà-vu", "unicode heading anchor slug");
 
 var temp = Path.Combine(Path.GetTempPath(), $"lumen-{Guid.NewGuid():N}.md");
